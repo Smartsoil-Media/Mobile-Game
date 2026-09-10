@@ -10,7 +10,7 @@ export type Kind =
   | 'church' | 'ministry' | 'siegeworkshop'
   | 'abbeymill' | 'kingsbarracks' | 'guildhall' | 'whitekeep'
   | 'chamberofcommerce' | 'cavalryschool' | 'royalvineyard' | 'redpalace'
-  | 'tree' | 'goldmine' | 'berrybush' | 'stonequarry' | 'deer' | 'crag' | 'croc' | 'relic'
+  | 'tree' | 'goldmine' | 'berrybush' | 'stonequarry' | 'deer' | 'sheep' | 'crag' | 'croc' | 'relic'
 
 export type Buildable = 'house' | 'farm' | 'mill' | 'barracks' | 'archeryrange' | 'stable' | 'watchtower' | 'wall' | 'gate' | 'lumbercamp' | 'miningcamp' | 'towncenter'
   | 'church' | 'ministry' | 'siegeworkshop'
@@ -112,6 +112,7 @@ export interface Projectile {
   speed: number
   dmg: number
   team: number
+  from?: number // who loosed it, so a struck deer knows which way to bolt
   // siege boulders: lobbed at a FIXED point (no homing), land with a splash
   kind?: 'boulder'
   sx?: number; sy?: number // launch point, for the flight arc
@@ -204,18 +205,18 @@ export const UNITS: Record<string, {
   speed: number; aggro: number; cost: Cost; time: number; r: number; los: number
   age?: number; name: string
 }> = {
-  villager: { hp: 30, dmg: 3, range: 16, cd: 1.0, speed: 31, aggro: 0, cost: cost({ food: 50 }), time: 7, r: 10, los: 160, name: 'Villager' },
-  swordsman: { hp: 70, dmg: 9, range: 18, cd: 0.9, speed: 37, aggro: 130, cost: cost({ food: 40, gold: 25 }), time: 9, r: 11, los: 180, age: 2, name: 'Swordsman' },
-  spearman: { hp: 55, dmg: 6, range: 20, cd: 1.0, speed: 37, aggro: 130, cost: cost({ food: 35, wood: 20 }), time: 8, r: 11, los: 180, name: 'Spearman' },
-  archer: { hp: 40, dmg: 6, range: 110, cd: 1.6, speed: 35, aggro: 150, cost: cost({ food: 30, gold: 35 }), time: 10, r: 10, los: 200, age: 2, name: 'Longbowman' },
-  scout: { hp: 45, dmg: 2, range: 14, cd: 1.0, speed: 58, aggro: 0, cost: cost({ food: 30, gold: 15 }), time: 8, r: 12, los: 280, name: 'Scout' },
-  knight: { hp: 110, dmg: 11, range: 16, cd: 0.9, speed: 50, aggro: 140, cost: cost({ food: 60, gold: 75 }), time: 12, r: 13, los: 220, age: 3, name: 'Knight' },
-  monk: { hp: 45, dmg: 0, range: 14, cd: 1.0, speed: 34, aggro: 0, cost: cost({ gold: 100 }), time: 16, r: 10, los: 190, age: 3, name: 'Monk' },
+  villager: { hp: 30, dmg: 3, range: 16, cd: 1.0, speed: 31, aggro: 0, cost: cost({ food: 50 }), time: 16, r: 10, los: 160, name: 'Villager' },
+  swordsman: { hp: 70, dmg: 9, range: 18, cd: 0.9, speed: 37, aggro: 130, cost: cost({ food: 40, gold: 25 }), time: 17, r: 11, los: 180, age: 2, name: 'Swordsman' },
+  spearman: { hp: 55, dmg: 6, range: 20, cd: 1.0, speed: 37, aggro: 130, cost: cost({ food: 35, wood: 20 }), time: 15, r: 11, los: 180, name: 'Spearman' },
+  archer: { hp: 40, dmg: 6, range: 110, cd: 1.6, speed: 35, aggro: 150, cost: cost({ food: 30, gold: 35 }), time: 18, r: 10, los: 200, age: 2, name: 'Longbowman' },
+  scout: { hp: 45, dmg: 2, range: 14, cd: 1.0, speed: 58, aggro: 0, cost: cost({ food: 30, gold: 15 }), time: 14, r: 12, los: 280, name: 'Scout' },
+  knight: { hp: 110, dmg: 11, range: 16, cd: 0.9, speed: 50, aggro: 140, cost: cost({ food: 60, gold: 75 }), time: 22, r: 13, los: 220, age: 3, name: 'Knight' },
+  monk: { hp: 45, dmg: 0, range: 14, cd: 1.0, speed: 34, aggro: 0, cost: cost({ gold: 100 }), time: 26, r: 10, los: 190, age: 3, name: 'Monk' },
   // siege engines: slow wooden machines from the workshop (Castle Age).
   // The mangonel lobs a splash boulder at clumps; the trebuchet outranges
   // every fortress but must plant its frame before it can loose.
-  mangonel: { hp: 90, dmg: 14, range: 200, cd: 4.0, speed: 22, aggro: 180, cost: cost({ wood: 140, gold: 80 }), time: 18, r: 14, los: 230, age: 3, name: 'Mangonel' },
-  trebuchet: { hp: 110, dmg: 55, range: 330, cd: 7.0, speed: 14, aggro: 0, cost: cost({ wood: 200, gold: 120 }), time: 24, r: 15, los: 280, age: 3, name: 'Trebuchet' },
+  mangonel: { hp: 90, dmg: 14, range: 200, cd: 4.0, speed: 22, aggro: 180, cost: cost({ wood: 140, gold: 80 }), time: 30, r: 14, los: 230, age: 3, name: 'Mangonel' },
+  trebuchet: { hp: 110, dmg: 55, range: 330, cd: 7.0, speed: 14, aggro: 0, cost: cost({ wood: 200, gold: 120 }), time: 40, r: 15, los: 280, age: 3, name: 'Trebuchet' },
 }
 
 // Buildings occupy a whole number of TILES, and `foot` is just half that span
@@ -278,10 +279,10 @@ export const KEEP_DMG = 5
 export const KEEP_BASE_ARROWS = 2
 // the cheap spear levy at the King's Barracks
 export const LEVY_SPEAR_COST = cost({ food: 20, wood: 10 })
-export const LEVY_SPEAR_TIME = 6
+export const LEVY_SPEAR_TIME = 11
 // the chevalier's discount at the School of Cavalry
 export const SCHOOL_KNIGHT_COST = cost({ food: 50, gold: 60 })
-export const SCHOOL_KNIGHT_TIME = 10
+export const SCHOOL_KNIGHT_TIME = 18
 
 // ---- champions: one mighty upgrade per military hall, Castle Age ----
 export type ChampId = 'infantry' | 'ranged' | 'cavalry'
@@ -310,9 +311,10 @@ export const NO_CHAMPS: Record<ChampId, boolean> = { infantry: false, ranged: fa
 export const RESOURCES: Record<string, { r: number; amount: number; gives: ResKind; name: string }> = {
   tree: { r: 16, amount: 60, gives: 'wood', name: 'Tree' },
   goldmine: { r: 34, amount: 500, gives: 'gold', name: 'Gold Mine' },
-  berrybush: { r: 14, amount: 120, gives: 'food', name: 'Berry Bush' },
+  berrybush: { r: 14, amount: 360, gives: 'food', name: 'Berry Bush' },
   stonequarry: { r: 30, amount: 350, gives: 'stone', name: 'Stone Quarry' },
   deer: { r: 11, amount: 90, gives: 'food', name: 'Deer' },
+  sheep: { r: 10, amount: 100, gives: 'food', name: 'Sheep' },
   croc: { r: 14, amount: 130, gives: 'food', name: 'Crocodile' },
 }
 
@@ -341,6 +343,23 @@ export const SANCTUARY_HEAL_RADIUS = 110
 
 // deer: shy little herds — hunt one down and its meat hauls home as food
 export const DEER_HP = 24
+// A hunting party looses arrows rather than walking up and poking: deer bolt,
+// and a villager who has to catch one first never gets any food home.
+export const HUNT_RANGE = 95
+export const HUNT_ARROW_SPEED = 230
+export const HUNT_DMG = 9
+
+// Sheep drift about until a scout comes near, then follow him home.
+export const SHEEP_AMBLE = 12
+export const SHEEP_FOLLOW = 26
+export const SHEEP_HEED = 120 // how close a scout must be for the flock to take notice
+export const SHEEP_PEN = 34 // near enough to the hall to be taken inside
+
+// A boulder is meant for walls. Against people it lands hard enough to matter
+// and no harder — full weight against soldiers made siege the only army worth
+// building.
+export const SIEGE_VS_UNIT = 0.5
+
 export const DEER_STRIKE = 8 // a villager's hunting poke
 export const DEER_AMBLE = 22
 export const DEER_FLEE = 95
@@ -533,7 +552,7 @@ const KIND_CODE = new Map<Kind, number>()
   'church', 'ministry', 'siegeworkshop',
   'abbeymill', 'kingsbarracks', 'guildhall', 'whitekeep',
   'chamberofcommerce', 'cavalryschool', 'royalvineyard', 'redpalace',
-  'tree', 'goldmine', 'berrybush', 'stonequarry', 'deer', 'crag', 'croc', 'relic',
+  'tree', 'goldmine', 'berrybush', 'stonequarry', 'deer', 'sheep', 'crag', 'croc', 'relic',
 ] as Kind[]).forEach((k, i) => KIND_CODE.set(k, i + 1))
 
 /**

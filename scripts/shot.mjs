@@ -595,7 +595,7 @@ const scoutsBefore = await page3.evaluate(() =>
 await page3.tap('[data-cmd="train-scout"]')
 await page3.waitForTimeout(200)
 await page3.evaluate(() => window.__game.setSpeed(15))
-await waitSim(page3, 12)
+await waitSim(page3, 20)
 const scoutsAfter = await page3.evaluate(() => {
   window.__game.setSpeed(1)
   return window.__game.state.ents.filter(e => e.team === 0 && e.kind === 'scout').length
@@ -1355,7 +1355,7 @@ await page3.evaluate((raxId) => {
   g.byId.get(raxId).queue.push({ kind: 'spearman', t: 0.1, total: 8 })
   window.__game.setSpeed(5)
 }, raxBanner)
-await waitSim(page3, 2)
+await waitSim(page3, 3)
 const routed = await page3.evaluate(({ raxId, spears }) => {
   const g = window.__game.state
   window.__game.setSpeed(1)
@@ -1636,7 +1636,7 @@ const ordination = await page3.evaluate(({ churchId }) => {
 console.log('ordination:', ordination)
 if (ordination.queued !== 1) throw new Error('the monk never joined the church queue')
 if (!ordination.loader) throw new Error('monk training should show a top-left loader')
-await waitSim(page3, 18)
+await waitSim(page3, 30)
 const pilgrimage = await page3.evaluate(({ churchId }) => {
   const g = window.__game.state
   window.__game.setSpeed(1)
@@ -1969,22 +1969,30 @@ await waitSim(page3, 1)
 const millCheck = await page3.evaluate(() => {
   const g = window.__game.state
   const tc = g.ents.find(e => e.team === 0 && e.kind === 'towncenter')
+  const eTC = g.ents.find(e => e.team === 1 && e.kind === 'towncenter')
+  // Far enough from home that the mill is clearly the closer drop-off, and
+  // nowhere near the rival — a mill is permanent, and its line of sight would
+  // leave their corner explored for every fog test that follows.
   const bush = g.ents.find(e => e.kind === 'berrybush' && (e.amount ?? 0) > 20 &&
-    Math.hypot(e.x - tc.x, e.y - tc.y) > 300) // far enough that the mill is clearly the closer drop-off
+    Math.hypot(e.x - tc.x, e.y - tc.y) > 300 &&
+    Math.hypot(e.x - eTC.x, e.y - eTC.y) > 700)
   if (!bush) throw new Error('setup: no far-off berry bush left for the mill test')
-  window.__game.spawn('mill', 0, bush.x + 90, bush.y + 60)
+  const millId = window.__game.spawn('mill', 0, bush.x + 90, bush.y + 60)
   const v = g.ents.find(e => e.team === 0 && e.kind === 'villager')
   v.x = bush.x + 20; v.y = bush.y + 20
   v.state = 'gather'; v.targetId = bush.id; v.gatherT = 0; v.carry = 0
   window.__game.setSpeed(15)
-  return { foodBefore: g.res[0].food }
+  return { foodBefore: g.res[0].food, millId }
 })
 await waitSim(page3, 22)
-const millResult = await page3.evaluate(() => {
+const millResult = await page3.evaluate(({ millId }) => {
   const g = window.__game.state
   window.__game.setSpeed(1)
-  return { food: g.res[0].food, mill: g.ents.some(e => e.team === 0 && e.kind === 'mill' && e.complete) }
-})
+  const out = { food: g.res[0].food, mill: g.ents.some(e => e.team === 0 && e.kind === 'mill' && e.complete) }
+  const mill = g.byId.get(millId) // tidy it away: a standing mill sees for the rest of the suite
+  if (mill) mill.hp = 0
+  return out
+}, millCheck)
 console.log('mill drop-off:', millCheck, '->', millResult)
 if (!millResult.mill) throw new Error('mill missing after spawn')
 if (millResult.food - millCheck.foodBefore < 12)
@@ -2972,7 +2980,7 @@ await page3.waitForTimeout(250)
 await page3.screenshot({ path: 'shots/15-archery-range.png' })
 await page3.tap('[data-cmd="train-archer"]')
 await page3.evaluate(() => window.__game.setSpeed(15))
-await waitSim(page3, 15)
+await waitSim(page3, 24)
 const archerBorn = await page3.evaluate(() => {
   const g = window.__game.state
   window.__game.setSpeed(1)

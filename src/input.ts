@@ -456,14 +456,20 @@ export function handleTap(g: Game, canvas: HTMLCanvasElement, sx: number, sy: nu
   if (g.selection.length) { g.selection = []; g.uiDirty = true }
 }
 
-function nearestSourceFor(g: Game, v: Ent, res: ResKind): Ent | null {
-  const raw = nearest(g, v.x, v.y, o => o.kind === SOURCE_OF[res] && (o.amount ?? 0) > 0)
+function nearestSourceFor(g: Game, v: Ent, res: ResKind, team = g.me): Ent | null {
+  // Food is the one that comes in more than one shape. Berries, a deer, a stray
+  // sheep and your own fields are all supper, so send the villager to whichever
+  // is actually closest rather than to a bush on the far side of the map.
   if (res === 'food') {
-    // only farms with no farmer — one pair of hands per field
-    const farm = nearest(g, v.x, v.y, o => o.kind === 'farm' && o.team === g.me && !!o.complete && !farmTaken(g, o, v))
-    if (farm && (!raw || dist(v.x, v.y, farm.x, farm.y) < dist(v.x, v.y, raw.x, raw.y))) return farm
+    return nearest(g, v.x, v.y, o => {
+      if (o.kind === 'farm') return o.team === team && !!o.complete && !farmTaken(g, o, v)
+      if (o.kind === 'berrybush') return (o.amount ?? 0) > 0
+      // a beast still on its feet is a hunt; one already down is a larder
+      if (o.kind === 'deer' || o.kind === 'sheep') return (o.amount ?? 0) > 0
+      return false
+    })
   }
-  return raw
+  return nearest(g, v.x, v.y, o => o.kind === SOURCE_OF[res] && (o.amount ?? 0) > 0)
 }
 
 // HUD pill tap: put one more villager on this resource — idle hands first,
@@ -477,7 +483,7 @@ export function sendVillagerToResource(g: Game, res: ResKind, team = g.me, tell 
     // the idle villager with the shortest walk to the goods
     let best = Infinity
     for (const v of idle) {
-      const src = nearestSourceFor(g, v, res)
+      const src = nearestSourceFor(g, v, res, team)
       const d = src ? dist(v.x, v.y, src.x, src.y) : Infinity
       if (d < best) { best = d; pick = v }
     }
@@ -495,7 +501,7 @@ export function sendVillagerToResource(g: Game, res: ResKind, team = g.me, tell 
     if (busiest) pick = groups[busiest]![groups[busiest]!.length - 1]
   }
   if (!pick) { if (tell) toast(g, 'Every villager is busy building or fighting.'); return }
-  const src = nearestSourceFor(g, pick, res)
+  const src = nearestSourceFor(g, pick, res, team)
   if (!src) {
     const names: Record<ResKind, string> = { wood: 'trees', food: 'food', gold: 'gold', stone: 'stone' }
     if (tell) toast(g, `No ${names[res]} left to gather.`)

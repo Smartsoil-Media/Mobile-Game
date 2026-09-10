@@ -1,11 +1,13 @@
 // Fixed-timestep simulation: unit state machines, combat, economy, enemy AI.
 import {
-  Game, Ent, Particle, LandmarkKind, TechId, ChampId, ResKind, UNITS, BUILDINGS, RESOURCES, SOURCE_OF, DMG_BONUS,
+  Game, Ent, Kind, Particle, LandmarkKind, TechId, ChampId, ResKind, UNITS, BUILDINGS, RESOURCES, SOURCE_OF, DMG_BONUS,
   CHAMPS, TECHS, LANDMARKS, LANDMARK_TRICKLES, AGE_NAMES,
   KEEP_RANGE, KEEP_VOLLEY, KEEP_DMG, KEEP_BASE_ARROWS,
   DEER_STRIKE, DEER_AMBLE, DEER_FLEE,
   CROC_DMG, CROC_CD, CROC_AGGRO, CROC_LEASH, CROC_SPEED,
   RELIC_GOLD_RATE, RELIC_FOOD_RATE, MONK_HEAL_RATE, MONK_HEAL_RADIUS, MONK_HEAL_TICK,
+  HUNT_RANGE, HUNT_ARROW_SPEED, HUNT_DMG, SIEGE_VS_UNIT,
+  SHEEP_AMBLE, SHEEP_FOLLOW, SHEEP_HEED, SHEEP_PEN,
   SANCTUARY_HEAL_RATE, SANCTUARY_HEAL_RADIUS,
   CARRY_CAP, GATHER_TICK, FARM_CYCLE, TC_RANGE, TC_VOLLEY, ARROW_DMG,
   TOWER_RANGE, TOWER_VOLLEY, TOWER_DMG, WORLD_W, WORLD_H,
@@ -269,22 +271,26 @@ function updateVillager(g: Game, e: Ent, dt: number): void {
       // a living beast must be brought down first: close in and strike —
       // a deer bolts between pokes; a crocodile stands its ground and bites back
       if (isBeast && res!.hp > 0) {
-        if (!inRange(e, res!, 8)) { moveToward(g, e, res!.x, res!.y, spd, dt); break }
+        // A deer is hunted with a bow, from as far off as the hunter can hit:
+        // walking up to poke one only teaches it to run. A crocodile is a
+        // different argument and is still settled at arm's length.
+        const shootable = res!.kind === 'deer'
+        const reach = shootable ? HUNT_RANGE : 8
+        if (!inRange(e, res!, reach)) { moveToward(g, e, res!.x, res!.y, spd, dt); break }
         if (Math.abs(res!.x - e.x) > 1) e.face = res!.x > e.x ? 1 : -1
         e.gatherT = (e.gatherT ?? 0) + dt
         if (e.gatherT >= GATHER_TICK) {
           e.gatherT = 0
-          res!.hp -= DEER_STRIKE
-          puff(g, res!.x, res!.y - 8, '#FFF3D6', 2, 'hit')
-          if (res!.hp <= 0) {
-            puff(g, res!.x, res!.y - 6, '#E8D5B5', 5)
-          } else if (res!.kind === 'deer') {
-            // startled: a short bolt away from the hunter, then it tires
-            const dx = res!.x - e.x, dy = res!.y - e.y
-            const d = len(dx, dy) || 1
-            res!.tx = res!.x + (dx / d) * 55
-            res!.ty = res!.y + (dy / d) * 55
-            res!.fleeT = 0.7
+          if (shootable) {
+            g.projectiles.push({
+              x: e.x, y: e.y - e.r * 0.9, targetId: res!.id, tx: res!.x, ty: res!.y,
+              speed: HUNT_ARROW_SPEED, dmg: HUNT_DMG, team: e.team, from: e.id,
+            })
+            cue(g, 'bow', e.x, e.y)
+          } else {
+            res!.hp -= DEER_STRIKE
+            puff(g, res!.x, res!.y - 8, '#FFF3D6', 2, 'hit')
+            if (res!.hp <= 0) puff(g, res!.x, res!.y - 6, '#E8D5B5', 5)
           }
         }
         break
@@ -400,6 +406,7 @@ function updateVillager(g: Game, e: Ent, dt: number): void {
         site.complete = true
         site.hp = b.hp
         puff(g, site.x, site.y - site.r * 0.5, '#FBF3E4', 10)
+        putCrewToWork(g, site)
         // a fence post finishing is a tap, a hall finishing is an occasion
         cue(g, site.kind === 'wall' ? 'place' : site.kind === 'gate' ? 'gate' : 'built', site.x, site.y)
         // a finished landmark IS the age-up: the new age dawns as the walls rise
@@ -841,6 +848,38 @@ function musterSlot(g: Game, team: number, banner: number, flag: { x: number; y:
   return { x: flag.x + dcos(a) * rd, y: flag.y + dsin(a) * rd }
 }
 
+// A camp is raised BECAUSE of what stands next to it. When the last nail goes
+// in, the hands that raised it start on the wood, the ore or the berries rather
+// than trailing back to the hall for orders — which is what anyone building a
+// lumber camp meant to happen anyway.
+const CAMP_HARVEST: Partial<Record<Kind, Kind[]>> = {
+  lumbercamp: ['tree'],
+  miningcamp: ['goldmine', 'stonequarry'],
+  mill: ['berrybush', 'sheep', 'deer'],
+  towncenter: ['berrybush', 'sheep', 'tree'],
+}
+
+function putCrewToWork(g: Game, site: Ent): void {
+  const crew = g.ents.filter(e =>
+    e.kind === 'villager' && e.team === site.team && e.state === 'build' && e.targetId === site.id)
+  if (!crew.length) return
+  if (site.kind === 'farm') { // the field they just sowed is the field they work
+    for (const v of crew) { v.state = 'gather'; v.targetId = site.id; v.resume = null }
+    return
+  }
+  const wants = CAMP_HARVEST[site.kind]
+  if (!wants) return
+  // whatever the camp was put here for: the nearest of it, from the camp itself
+  const spoil = nearest(g, site.x, site.y,
+    o => wants.includes(o.kind) && (o.amount ?? 0) > 0 && (o.kind !== 'sheep' || o.hp <= 0), 260)
+  if (!spoil) return
+  for (const v of crew) {
+    v.state = 'gather'
+    v.targetId = spoil.id
+    v.resume = null
+  }
+}
+
 function killEnt(g: Game, e: Ent): void {
   // a falling building spills its garrison out instead of taking them with it
   if ((e.garrison ?? 0) > 0) {
@@ -1014,7 +1053,8 @@ export function update(g: Game, dt: number): void {
           if (o.team < 0 || o.team === p.team || o.hidden) continue
           if (!isUnit(o) && !isBuilding(o)) continue
           if (dist(p.tx, p.ty, o.x, o.y) > (p.splash ?? 0) + o.r) continue
-          o.hp -= p.dmg
+          // a boulder flattens a wall; it does not flatten a man twice over
+          o.hp -= isUnit(o) ? p.dmg * SIEGE_VS_UNIT : p.dmg
           puff(g, o.x, o.y - o.r * 0.4, '#FFF3D6', 2, 'hit')
           if (o.team === 0) alertPing(g, o.x, o.y)
         }
@@ -1022,6 +1062,18 @@ export function update(g: Game, dt: number): void {
         t.hp -= p.dmg
         puff(g, t.x, t.y - t.r * 0.5, '#FFF3D6', 2, 'hit')
         cue(g, 'arrowhit', t.x, t.y)
+        if (t.kind === 'deer') {
+          if (t.hp <= 0) puff(g, t.x, t.y - 6, '#E8D5B5', 5)
+          else {
+            // struck: a short bolt away from whoever loosed it, then it tires
+            const shooter = p.from !== undefined ? g.byId.get(p.from) : undefined
+            const dx = shooter ? t.x - shooter.x : 1, dy = shooter ? t.y - shooter.y : 0
+            const d = len(dx, dy) || 1
+            t.tx = t.x + (dx / d) * 55
+            t.ty = t.y + (dy / d) * 55
+            t.fleeT = 0.7
+          }
+        }
         if (t.team === 0) alertPing(g, t.x, t.y)
       }
     } else {
