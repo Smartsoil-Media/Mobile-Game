@@ -3,7 +3,7 @@ import { Game, Ent, CivId, BUILDINGS, BANNERS, PLACE_SNAP, TILE, TILT, dist, isU
 import { isVisibleToPlayer, canPlaceAt, placementCells, wallLinePoints, fogIndex } from './world'
 import { inWater } from './nav'
 import {
-  drawTree, drawMine, drawBush, drawQuarry, drawDeer, drawCrag, drawCroc, drawTC, drawHouse, drawBarracks,
+  drawTree, drawMine, drawBush, drawQuarry, drawDeer, drawSheep, drawCrag, drawCroc, drawTC, drawHouse, drawBarracks,
   drawLumberCamp, drawMiningCamp, drawMill, drawStable, drawFarm, drawWatchtower, drawArcheryRange, drawSite,
   drawWall, drawGate, groundDecal, setDecals, baseSkirt,
   drawAbbeyMill, drawKingsBarracks, drawGuildhall, drawWhiteKeep,
@@ -557,7 +557,7 @@ export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
 
   const sorted = g.ents
     .filter(e => e.kind !== 'farm' && !e.hidden && !(isUnit(e) && e.team !== g.me && e.team >= 0 && !isVisibleToPlayer(g, e)) &&
-      !((e.kind === 'deer' || e.kind === 'croc') && g.fog[g.me].visible[fogIndex(g, e.x, e.y)] !== 1) &&
+      !((e.kind === 'deer' || e.kind === 'croc' || e.kind === 'sheep') && g.fog[g.me].visible[fogIndex(g, e.x, e.y)] !== 1) &&
       !(e.kind === 'relic' && (e.heldBy !== undefined || e.shrineId !== undefined ||
         g.fog[g.me].explored[fogIndex(g, e.x, e.y)] !== 1)))
     .sort((a, b) => (a.y + a.r) - (b.y + b.r))
@@ -578,6 +578,7 @@ export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
     switch (e.kind) {
       case 'tree': drawTree(ctx, e, time); break
       case 'deer': drawDeer(ctx, e, time); break
+      case 'sheep': drawSheep(ctx, e, time); break
       case 'croc': drawCroc(ctx, e, time, e.hp > 0 && inWater(g, e.x, e.y)); break
       case 'crag': drawCrag(ctx, e); break
       case 'goldmine': drawMine(ctx, e); break

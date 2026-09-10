@@ -150,7 +150,7 @@ function alertPing(g: Game, x: number, y: number): void {
 function attackTarget(g: Game, e: Ent, dt: number): void {
   const s = UNITS[e.kind]
   const t = e.targetId !== undefined ? g.byId.get(e.targetId) : undefined
-  if (t && (t.kind === 'croc' || t.kind === 'deer') && t.hp <= 0) {
+  if (t && (t.kind === 'croc' || t.kind === 'deer' || t.kind === 'sheep') && t.hp <= 0) {
     // the beast is down — a bundle for the villagers, not a foe
     if (e.resume) { e.state = 'attackmove'; e.tx = e.resume.x; e.ty = e.resume.y }
     else e.state = 'idle'
@@ -237,7 +237,7 @@ function updateVillager(g: Game, e: Ent, dt: number): void {
     case 'gather': {
       const res = e.targetId !== undefined ? g.byId.get(e.targetId) : undefined
       const isFarm = res?.kind === 'farm'
-      const isBeast = res?.kind === 'deer' || res?.kind === 'croc'
+      const isBeast = res?.kind === 'deer' || res?.kind === 'croc' || res?.kind === 'sheep'
       const dead = !res ||
         (isFarm ? (!res.complete || res.team !== e.team || res.hp <= 0) :
           isBeast ? res.hp <= 0 && (res.amount ?? 0) <= 0 : (res.amount ?? 0) <= 0)
@@ -274,7 +274,7 @@ function updateVillager(g: Game, e: Ent, dt: number): void {
         // A deer is hunted with a bow, from as far off as the hunter can hit:
         // walking up to poke one only teaches it to run. A crocodile is a
         // different argument and is still settled at arm's length.
-        const shootable = res!.kind === 'deer'
+        const shootable = res!.kind === 'deer' || res!.kind === 'sheep'
         const reach = shootable ? HUNT_RANGE : 8
         if (!inRange(e, res!, reach)) { moveToward(g, e, res!.x, res!.y, spd, dt); break }
         if (Math.abs(res!.x - e.x) > 1) e.face = res!.x > e.x ? 1 : -1
@@ -449,6 +449,61 @@ function updateVillager(g: Game, e: Ent, dt: number): void {
     case 'garrison': garrisonWalk(g, e, dt); break
     case 'attack': attackTarget(g, e, dt); break
     default: break // idle: villagers wait for orders (the enemy AI assigns its own)
+  }
+}
+
+// ---- sheep ----
+// They drift about a patch of grass until a scout rides near, and then they
+// follow him — which is the whole game of them: a scout who goes looking for
+// the map comes home leading supper. Tap your town hall with him and the flock
+// goes inside to be butchered.
+function updateSheep(g: Game, e: Ent, dt: number): void {
+  if (e.hp <= 0) return // down: a quiet bundle in the grass, same as a deer
+
+  // penned: walking into the hall that was named for them
+  if (e.targetId !== undefined) {
+    const pen = g.byId.get(e.targetId)
+    if (!pen || !pen.complete) { e.targetId = undefined; return }
+    if (dist(e.x, e.y, pen.x, pen.y) <= pen.r + SHEEP_PEN) {
+      // butchered at the door: the whole animal, straight into the stores
+      g.res[pen.team].food += e.amount ?? 0
+      puff(g, e.x, e.y - 6, '#F4E4C6', 8)
+      cue(g, 'drop', e.x, e.y)
+      if (pen.team === g.me) toast(g, `A sheep is brought in — ${Math.round(e.amount ?? 0)} food.`)
+      e.hp = 0
+      e.amount = 0
+      const i = g.ents.indexOf(e)
+      if (i >= 0) g.ents.splice(i, 1)
+      g.byId.delete(e.id)
+      return
+    }
+    moveToward(g, e, pen.x, pen.y, SHEEP_FOLLOW, dt)
+    return
+  }
+
+  // a scout close by is a shepherd whether he meant to be or not
+  const shepherd = nearest(g, e.x, e.y, o => o.kind === 'scout' && !o.hidden, SHEEP_HEED)
+  if (shepherd) {
+    e.herder = shepherd.id
+    // trail him rather than crowd him — a flock underfoot is no use to anyone
+    if (dist(e.x, e.y, shepherd.x, shepherd.y) > 34) {
+      moveToward(g, e, shepherd.x, shepherd.y, SHEEP_FOLLOW, dt)
+      return
+    }
+    e.tx = undefined; e.ty = undefined
+    return
+  }
+  e.herder = undefined
+
+  // left alone: a few steps of grazing, then a stand and a chew
+  e.scanT = (e.scanT ?? 0) - dt
+  if (e.scanT <= 0) {
+    e.scanT = 4 + rnd(g) * 5
+    e.tx = (e.homeX ?? e.x) + (rnd(g) - 0.5) * 70
+    e.ty = (e.homeY ?? e.y) + (rnd(g) - 0.5) * 55
+  }
+  if (e.tx !== undefined && moveToward(g, e, e.tx, e.ty!, SHEEP_AMBLE, dt)) {
+    e.tx = undefined; e.ty = undefined
   }
 }
 
@@ -952,7 +1007,7 @@ function separation(g: Game): void {
     const doorway = inOwnDoorway(gates, a)
     for (const o of g.ents) {
       if (o === a || isUnit(o)) continue
-      if (o.kind === 'deer') continue // soft little things — they step around us
+      if (o.kind === 'deer' || o.kind === 'sheep') continue // soft little things — they step around us
       if (o.kind === 'farm') continue // a field is walked over, furrows and all
       if (o.kind === 'croc' && o.hp <= 0) continue // a bundle doesn't block the bank
       // a relic in a monk's arms (or on a shrine) rides along — only a free
@@ -978,7 +1033,7 @@ function separation(g: Game): void {
   // the bank it came from (fords are shallow and pass freely)
   if (g.streams.length) {
     for (const a of g.ents) {
-      if (!(isUnit(a) || a.kind === 'deer') || a.hidden) continue
+      if (!(isUnit(a) || a.kind === 'deer' || a.kind === 'sheep') || a.hidden) continue
       if (!inWater(g, a.x, a.y, a.r * 0.3)) continue
       const s = streamDist(g, a.x, a.y)
       // push directly away from the centerline to just past the bank
@@ -1019,6 +1074,8 @@ export function update(g: Game, dt: number): void {
       if (e.kind === 'trebuchet' && e.stepped) e.setup = 0 // rolling again: the frame comes down
     } else if (e.kind === 'deer') {
       updateDeer(g, e, dt)
+    } else if (e.kind === 'sheep') {
+      updateSheep(g, e, dt)
     } else if (e.kind === 'croc') {
       updateCroc(g, e, dt)
     } else if (isBuilding(e)) {
@@ -1062,7 +1119,7 @@ export function update(g: Game, dt: number): void {
         t.hp -= p.dmg
         puff(g, t.x, t.y - t.r * 0.5, '#FFF3D6', 2, 'hit')
         cue(g, 'arrowhit', t.x, t.y)
-        if (t.kind === 'deer') {
+        if (t.kind === 'deer' || t.kind === 'sheep') {
           if (t.hp <= 0) puff(g, t.x, t.y - 6, '#E8D5B5', 5)
           else {
             // struck: a short bolt away from whoever loosed it, then it tires

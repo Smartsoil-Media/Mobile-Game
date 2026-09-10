@@ -10,7 +10,7 @@ import { pop, canAfford, pay, toast, ringBell, openDoors, gatherResOf, gateSnap,
 import { issue, setLink, resetNet, linked, linkDropped, desyncedAt, stalledFor, Link } from './net'
 import { invite, join, Invite } from './rtc'
 import { selectArmy, selectBanner, raiseBanner, selectUnitsOfKind, tryPlaceBuilding, snapPlace, sendVillagerToResource, cycleIdleVillager, clampCamera, formationOf, commandMove, beginMuster, cancelMuster, clearMuster } from './input'
-import { drawTC, drawHouse, drawBarracks, drawLumberCamp, drawMiningCamp, drawMill, drawStable, drawFarm, drawWatchtower, drawArcheryRange, drawWall, drawGate, drawVillager, drawSwordsman, drawSpearman, drawArcher, drawScout, drawKnight, drawAbbeyMill, drawKingsBarracks, drawGuildhall, drawWhiteKeep, drawChamberOfCommerce, drawCavalrySchool, drawRoyalVineyard, drawRedPalace, drawChurch, drawMinistry, drawMonk, drawSiegeWorkshop, drawMangonel, drawTrebuchet, drawTree, drawMine, drawBush, drawQuarry, drawDeer, drawCroc, drawCrag, drawRelic } from './sprites'
+import { drawTC, drawHouse, drawBarracks, drawLumberCamp, drawMiningCamp, drawMill, drawStable, drawFarm, drawWatchtower, drawArcheryRange, drawWall, drawGate, drawVillager, drawSwordsman, drawSpearman, drawArcher, drawScout, drawKnight, drawAbbeyMill, drawKingsBarracks, drawGuildhall, drawWhiteKeep, drawChamberOfCommerce, drawCavalrySchool, drawRoyalVineyard, drawRedPalace, drawChurch, drawMinistry, drawMonk, drawSiegeWorkshop, drawMangonel, drawTrebuchet, drawTree, drawMine, drawBush, drawQuarry, drawDeer, drawSheep, drawCroc, drawCrag, drawRelic } from './sprites'
 
 const ICON = {
   wood: `<svg viewBox="0 0 24 24" width="17" height="17"><rect x="3" y="9" width="15" height="7" rx="3.5" fill="#8B6A4A"/><circle cx="18" cy="12.5" r="3.5" fill="#C89B6E"/><circle cx="18" cy="12.5" r="1.6" fill="#8B6A4A"/><path d="M6 11.5h7M6 14h5" stroke="#6F5238" stroke-width="1.2" stroke-linecap="round"/></svg>`,
@@ -92,6 +92,7 @@ function spriteIcon(kind: string, age = 2, civ: CivId = iconCiv): HTMLCanvasElem
     berrybush: { scale: 1.5, cx: 0, cy: -6 },
     stonequarry: { scale: 0.85, cx: 0, cy: -6 },
     deer: { scale: 1.5, cx: 0, cy: -8 },
+    sheep: { scale: 1.6, cx: 0, cy: -7 },
     croc: { scale: 1.0, cx: 0, cy: -2 },
     crag: { scale: 0.7, cx: 0, cy: -8 },
     relic: { scale: 1.3, cx: 0, cy: -10 },
@@ -139,6 +140,7 @@ function spriteIcon(kind: string, age = 2, civ: CivId = iconCiv): HTMLCanvasElem
     case 'berrybush': drawBush(ctx, fake, 0); break
     case 'stonequarry': drawQuarry(ctx, fake); break
     case 'deer': drawDeer(ctx, fake, 0); break
+    case 'sheep': drawSheep(ctx, fake, 0); break
     case 'croc': drawCroc(ctx, fake, 0, false); break
     case 'crag': drawCrag(ctx, fake); break
     case 'relic': drawRelic(ctx, fake, 0); break

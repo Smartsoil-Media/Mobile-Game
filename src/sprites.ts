@@ -1278,6 +1278,52 @@ export function drawCroc(ctx: CanvasRenderingContext2D, e: Ent, t: number, subme
 }
 
 // a shy little deer — and, once brought down, a quiet bundle in the grass
+// A sheep: a cloud on four dark legs. Deliberately paler and rounder than a
+// deer, because the whole point is spotting one from across the meadow and
+// riding over to collect it.
+export function drawSheep(ctx: CanvasRenderingContext2D, e: Ent, t: number): void {
+  const f = (e.face ?? 1) >= 0 ? 1 : -1
+  if (e.hp <= 0) {
+    const left = Math.max(0.4, (e.amount ?? 100) / 100)
+    shadow(ctx, e.x, e.y + 3, 11 * left + 2, 4)
+    ctx.fillStyle = '#E8E2D4'
+    ctx.beginPath(); ctx.ellipse(e.x, e.y - 3, 10 * left + 1, 6 * left + 0.5, 0, 0, Math.PI * 2); ctx.fill()
+    ctx.fillStyle = '#4A4038'
+    ctx.beginPath(); ctx.ellipse(e.x + 6 * f * left, e.y - 4, 3.4, 2.8, 0.2 * f, 0, Math.PI * 2); ctx.fill()
+    return
+  }
+  const step = e.stepped ? Math.sin(t * 8 + (e.phase ?? 0)) : 0
+  const bob = e.stepped ? Math.abs(Math.sin(t * 8 + (e.phase ?? 0))) * 1 : Math.sin(t * 1.4 + (e.phase ?? 0)) * 0.4
+  shadow(ctx, e.x, e.y + 4, 10, 3.6)
+  ctx.save()
+  ctx.translate(0, -bob)
+  // short dark legs
+  ctx.strokeStyle = '#4A4038'
+  ctx.lineWidth = 2.1
+  ctx.lineCap = 'round'
+  ctx.beginPath()
+  ctx.moveTo(e.x - 4.5 * f, e.y - 5); ctx.lineTo(e.x - 4.5 * f + step * 1.6, e.y + 4)
+  ctx.moveTo(e.x + 4 * f, e.y - 5); ctx.lineTo(e.x + 4 * f - step * 1.6, e.y + 4)
+  ctx.stroke()
+  // the fleece: three overlapping puffs so the outline reads as wool
+  ctx.fillStyle = '#F2EDE1'
+  ctx.beginPath(); ctx.ellipse(e.x, e.y - 8.5, 8.5, 6, 0, 0, Math.PI * 2); ctx.fill()
+  ctx.beginPath(); ctx.arc(e.x - 5 * f, e.y - 10, 4.2, 0, Math.PI * 2); ctx.fill()
+  ctx.beginPath(); ctx.arc(e.x + 1.5 * f, e.y - 11.5, 4.6, 0, Math.PI * 2); ctx.fill()
+  ctx.globalAlpha = 0.3
+  ctx.fillStyle = '#C9C0AE'
+  ctx.beginPath(); ctx.ellipse(e.x + 2 * f, e.y - 7, 6.4, 4, 0, 0, Math.PI * 2); ctx.fill()
+  ctx.globalAlpha = 1
+  // head, tucked low the way a grazing sheep holds it
+  ctx.fillStyle = '#4A4038'
+  ctx.beginPath(); ctx.ellipse(e.x + 8 * f, e.y - 6.5, 3.6, 3, 0.25 * f, 0, Math.PI * 2); ctx.fill()
+  ctx.fillStyle = '#F2EDE1' // a tuft between the ears
+  ctx.beginPath(); ctx.arc(e.x + 6.6 * f, e.y - 8.6, 2.2, 0, Math.PI * 2); ctx.fill()
+  ctx.fillStyle = '#3A322C'
+  ctx.beginPath(); ctx.ellipse(e.x + 9.6 * f, e.y - 8.4, 1.5, 1.1, 0.5 * f, 0, Math.PI * 2); ctx.fill()
+  ctx.restore()
+}
+
 export function drawDeer(ctx: CanvasRenderingContext2D, e: Ent, t: number): void {
   const f = (e.face ?? 1) >= 0 ? 1 : -1
   if (e.hp <= 0) {

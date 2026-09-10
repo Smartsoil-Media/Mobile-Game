@@ -2344,7 +2344,11 @@ await page3.evaluate(() => {
   const g = window.__game.state
   const tc = g.ents.find(e => e.team === 0 && e.kind === 'towncenter')
   window.__game.select(tc.id)
-  g.camera.x = 330; g.camera.y = 550 // open meadow
+  // Ground that is open NOW: by this point the meadow has been built over
+  // several times, and a patch named in numbers is a patch someone has since
+  // put a landmark on.
+  const spot = window.__findSpot(34, tc.x - 60, tc.y - 380)
+  g.camera.x = spot.x; g.camera.y = spot.y
 })
 await page3.tap('#game', { position: canvasBox })
 await page3.waitForTimeout(250)
@@ -2356,7 +2360,9 @@ await page3.evaluate(() => {
   const vills = g.ents.filter(e => e.team === 0 && e.kind === 'villager')
   window.__game.select(vills[0].id)
   g.res[0].wood = 200
-  g.camera.x = 330; g.camera.y = 550
+  const tc = g.ents.find(e => e.team === 0 && e.kind === 'towncenter')
+  const spot = window.__findSpot(34, tc.x - 60, tc.y - 380)
+  g.camera.x = spot.x; g.camera.y = spot.y
   g.uiDirty = true
 })
 await page3.waitForTimeout(250)
@@ -2674,6 +2680,82 @@ const crewResult = await page3.evaluate(({ farmId, farmerIds }) => {
 }, crewSetup)
 console.log('farm crew cap:', crewResult)
 if (crewResult.onFarm > 1) throw new Error('two villagers worked the same farm')
+
+// 13.55) sheep: a scout who rides out looking for the map comes home leading
+// supper. They graze until he is near, trail him while he is, and go into the
+// hall when he taps it.
+{
+  const flockStart = await page3.evaluate(() => {
+    const g = window.__game.state
+    g.ai.enabled = false
+    const tc = g.ents.find(e => e.team === 0 && e.kind === 'towncenter')
+    const sheep = g.ents.filter(e => e.kind === 'sheep' && e.hp > 0)
+    const scout = g.ents.find(e => e.team === 0 && e.kind === 'scout')
+    if (!sheep.length) throw new Error('setup: the meadow has no sheep')
+    if (!scout) throw new Error('setup: no scout to herd with')
+    // put the scout in the middle of the nearest flock
+    const near = sheep.slice().sort((a, b) =>
+      Math.hypot(a.x - tc.x, a.y - tc.y) - Math.hypot(b.x - tc.x, b.y - tc.y))[0]
+    const flock = sheep.filter(sh => Math.hypot(sh.x - near.x, sh.y - near.y) < 90).map(sh => sh.id)
+    scout.x = near.x + 20; scout.y = near.y + 15
+    scout.state = 'idle'; scout.tx = undefined
+    window.__game.setSpeed(8)
+    return { flock, scoutId: scout.id, tcId: tc.id, sheepTotal: sheep.length }
+  })
+  console.log('flock found:', { onMap: flockStart.sheepTotal, nearScout: flockStart.flock.length })
+  if (flockStart.sheepTotal < 8) throw new Error('the meadow should carry a few flocks, got ' + flockStart.sheepTotal)
+  await waitSim(page3, 3)
+  const heeding = await page3.evaluate(({ flock, scoutId }) => {
+    const g = window.__game.state
+    return flock.filter(id => g.byId.get(id)?.herder === scoutId).length
+  }, flockStart)
+  console.log('sheep heeding the scout:', heeding, 'of', flockStart.flock.length)
+  if (!heeding) throw new Error('no sheep took any notice of the scout beside them')
+
+  // ride home, flock in tow, and put them in the hall
+  const penning = await page3.evaluate(({ scoutId, tcId }) => {
+    const g = window.__game.state
+    const scout = g.byId.get(scoutId), tc = g.byId.get(tcId)
+    scout.x = tc.x + 70; scout.y = tc.y + 70
+    const following = g.ents.filter(e => e.kind === 'sheep' && e.herder === scoutId)
+    following.forEach((sh, i) => { sh.x = scout.x + 20 + i * 8; sh.y = scout.y + 20 })
+    g.selection = [scoutId]
+    g.uiDirty = true
+    window.__game.issueCmd({ t: 'unit', p: 0, ids: [scoutId], v: 'herd', target: tcId })
+    window.__game.setSpeed(10)
+    return { food: Math.round(g.res[0].food), sent: following.length, sheep: g.ents.filter(e => e.kind === 'sheep').length }
+  }, flockStart)
+  await waitSim(page3, 8)
+  const penned = await page3.evaluate(() => {
+    const g = window.__game.state
+    window.__game.setSpeed(1)
+    return { food: Math.round(g.res[0].food), sheep: g.ents.filter(e => e.kind === 'sheep').length }
+  })
+  console.log('penned at the hall:', penning, '->', penned)
+  if (penning.sent < 1) throw new Error('nothing was following the scout home')
+  if (penned.sheep !== penning.sheep - penning.sent)
+    throw new Error(`the flock did not go inside: ${penning.sheep} -> ${penned.sheep}`)
+  if (penned.food - penning.food < 90 * penning.sent)
+    throw new Error(`a penned sheep should be worth its full weight in food: +${penned.food - penning.food}`)
+  // and a grazing sheep never stops you building where it stands
+  const buildable = await page3.evaluate(() => {
+    const g = window.__game.state
+    const sh = g.ents.find(e => e.kind === 'sheep' && e.hp > 0)
+    return sh ? window.__game.canPlaceAt('house', sh.x, sh.y) : null
+  })
+  console.log('can build where a sheep grazes:', buildable)
+  if (buildable === false) throw new Error('a sheep should not be able to veto a house')
+  // put the scout back out of the way and hand the selection back: the tests
+  // that follow expect to choose their own
+  await page3.evaluate(({ scoutId, tcId }) => {
+    const g = window.__game.state
+    const scout = g.byId.get(scoutId), tc = g.byId.get(tcId)
+    if (scout && tc) { scout.x = tc.x - 90; scout.y = tc.y - 50; scout.state = 'idle' }
+    g.selection = []
+    g.uiDirty = true
+  }, flockStart)
+  await waitSim(page3, 1)
+}
 
 // 13.6) the hunt: a villager runs a deer down and hauls venison to the mill
 const deerSetup = await page3.evaluate(() => {

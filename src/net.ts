@@ -15,7 +15,7 @@ import {
   commandMove, commandAttack, commandBuild, tryPlaceBuilding, tryPlaceWall,
   sendVillagerToResource, raiseBanner, plantMuster, clearMuster, commandGather,
 } from './input'
-import { trainAt, researchAt, ringBell, openDoors } from './world'
+import { trainAt, researchAt, ringBell, openDoors, toast } from './world'
 import { update } from './sim'
 import { checksum } from './data'
 
@@ -24,7 +24,7 @@ export interface UnitCmd {
   t: 'unit'
   p: number
   ids: number[]
-  v: 'move' | 'attack' | 'gather' | 'build' | 'garrison' | 'relic' | 'enshrine'
+  v: 'move' | 'attack' | 'gather' | 'build' | 'garrison' | 'relic' | 'enshrine' | 'herd'
   x?: number
   y?: number
   target?: number
@@ -242,6 +242,23 @@ export function applyCmd(g: Game, c: Cmd): void {
       } else if (c.v === 'gather' && c.target !== undefined) {
         const tgt = g.byId.get(c.target)
         if (tgt) commandGather(g, us, tgt)
+      } else if (c.v === 'herd') {
+        // the scouts named here bring whatever flock is trailing them to the hall
+        if (c.target === undefined) return
+        const pen = g.byId.get(c.target)
+        if (!pen || pen.team !== c.p) return
+        let sent = 0
+        for (const o of g.ents) {
+          if (o.kind !== 'sheep' || o.hp <= 0) continue
+          if (o.herder === undefined || !c.ids.includes(o.herder)) continue
+          o.targetId = pen.id
+          sent++
+        }
+        if (mine) {
+          toast(g, sent
+            ? `${sent} sheep sent to the hall.`
+            : 'No sheep are following — ride closer to a flock first.')
+        }
       } else if (c.v === 'garrison' || c.v === 'relic' || c.v === 'enshrine') {
         if (c.target === undefined) return
         const tgt = g.byId.get(c.target)

@@ -65,13 +65,34 @@ chase at its edge.
   gold — then the scythe, a puff of chaff, and back to bare earth. The
   farmer stands in the **middle of his own field**, so it's plain at a
   glance who is tending what
-- **Berry bushes** forage out, **mines and quarries** shrink to rubble,
+- **Berry bushes** hold 360 food — a patch is a long errand, not a quick one.
+  They forage out, **mines and quarries** shrink to rubble,
   **trees** leave stumps — and once they're spent you can build straight
   over them
-- **Deer** graze in shy little herds. Send a villager at one to **hunt**:
-  the deer bolts in short hops, three pokes bring it down, and the venison
-  (90 food) hauls to any food drop-off. Herds amble, keep their distance,
-  and only show in live sight
+- **Deer** graze in shy little herds. Send a villager at one to **hunt** and
+  he looses arrows at it from about ninety pixels off — chasing something
+  that bolts every time you touch it never fed anyone. Each hit sends it a
+  short hop away from the shooter; the venison (90 food) hauls to any food
+  drop-off. Herds amble, keep their distance, and only show in live sight.
+  A **crocodile** is still settled at arm's length, since it bites back
+- **Sheep** drift about the meadow in small flocks, and follow any **scout**
+  who rides within about 120px. That is the whole game of them: a scout sent
+  out to find the map comes home leading supper. With him selected, **tap
+  your Town Hall** and everything trailing him walks inside and is butchered
+  — 100 food apiece, straight into the stores. A villager can also just hunt
+  one where it stands. Neither a sheep nor a deer blocks building: they
+  wander off, and a flock grazing on the spot you wanted is no reason to
+  refuse the house
+- **Putting a villager on food** finds the nearest *food*, not the nearest
+  bush — berries, a deer, a stray sheep or one of your own fields, whichever
+  is actually closest
+- **A camp starts its crew working.** A lumber camp is raised because of the
+  wood beside it, so when the last nail goes in the builders start on that
+  wood — a mining camp on the ore, a mill on the berries, a farm on the field
+  they just sowed
+- **Training is slow on purpose.** A villager is 16 seconds, a spearman 15,
+  a knight 22, a trebuchet 40. Turning out a villager every seven seconds is
+  not an economy, it's a tap you leave running
 - **Economy shape**: food trains villagers (50) and soldiers (40 + 25 gold);
   wood pays for buildings; **stone + wood builds new Town Halls** (200w/150s)
   for +5 pop and forward drop-offs
@@ -169,7 +190,9 @@ chase at its edge.
 - **Siege Workshop** (200 wood, Castle Age) builds the engines of war.
   The **Mangonel** (140w + 80g) lobs a boulder that shatters on impact —
   everything near where it lands is hit, so clumped defenders scatter or
-  suffer — but it can't drop a shot at its own feet: knights that close
+  suffer. A boulder is meant for **walls**, though: against a person it
+  lands at **half weight**, because at full weight siege was simply the
+  only army worth building. It also can't drop a shot at its own feet: knights that close
   the gap shred it (cavalry carries a bonus against siege). The
   **Trebuchet** (200w + 120g) outranges every tower and keep on the
   meadow, but must stand still ~3 seconds to plant its frame before it

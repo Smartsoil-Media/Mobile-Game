@@ -68,6 +68,7 @@ export interface Ent {
   avoidSide?: number // 1 | -1: which way we're sliding around an obstacle
   chaseT?: number // keep closing a touch after re-entering attack range
   stuckT?: number // time spent walking without getting anywhere
+  herder?: number // the scout a sheep has decided to follow
   homeX?: number // where a deer's heart is — it ambles near here
   homeY?: number
   fleeT?: number // a startled deer bolts for this long
@@ -366,6 +367,7 @@ export const DEER_FLEE = 95
 // crocodiles: they lurk at the water and bite whatever strays close.
 // One villager loses that fight; three hunters end it in seconds.
 export const CROC_HP = 100
+export const SHEEP_HP = 32 // a sheep does not put up much of an argument
 export const CROC_DMG = 7
 export const CROC_CD = 1.2
 export const CROC_AGGRO = 70

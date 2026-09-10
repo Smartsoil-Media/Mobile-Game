@@ -1,7 +1,7 @@
 // World creation and shared queries/helpers.
 import {
   Game, Ent, Kind, Cost, Pt, ResKind, ChampId, TechId, UNITS, BUILDINGS, RESOURCES, DROPOFFS,
-  CHAMPS, TECHS, NO_CHAMPS, NO_TECHS, DEER_HP, CROC_HP, AGE_NAMES,
+  CHAMPS, TECHS, NO_CHAMPS, NO_TECHS, DEER_HP, CROC_HP, SHEEP_HP, AGE_NAMES,
   LEVY_SPEAR_COST, LEVY_SPEAR_TIME, SCHOOL_KNIGHT_COST, SCHOOL_KNIGHT_TIME,
   NEUTRAL, POP_MAX, FOG_CELL, PLACE_SNAP, WORLD_W, WORLD_H, LION_BANNER,
   dist, isUnit, isBuilding, isResource, mustBanner, BANNER_MAX, Formation, rnd, rndInt, dcos, dsin, q,
@@ -56,9 +56,9 @@ export function spawn(g: Game, kind: Kind, team: number, x: number, y: number, c
   } else {
     const s = RESOURCES[kind]
     e.r = s.r; e.amount = s.amount; e.hp = e.maxHp = 1
-    if (kind === 'deer' || kind === 'croc') {
+    if (kind === 'deer' || kind === 'croc' || kind === 'sheep') {
       // wildlife starts alive; brought down, it lingers as a quiet bundle
-      e.hp = e.maxHp = kind === 'croc' ? CROC_HP : DEER_HP
+      e.hp = e.maxHp = kind === 'croc' ? CROC_HP : kind === 'sheep' ? SHEEP_HP : DEER_HP
       e.homeX = x; e.homeY = y
       e.scanT = rnd(g) * 3
       e.cd = 0
@@ -202,6 +202,14 @@ export function createGame(opts?: { seed?: number }): Game {
     for (const rl of [{ x: 860, y: 460 }, { x: 1140, y: 760 }, { x: 700, y: 950 }]) {
       spawn(g, 'relic', NEUTRAL, rl.x, rl.y); mark(rl.x, rl.y, 14)
     }
+    // Flocks of sheep, scattered where a scout riding out will find them — one
+    // pair within easy reach of each village and the rest out in the wilds.
+    // Placed last, after everything fixed, so the classic meadow's dice fall
+    // exactly as they always have.
+    for (const flock of [
+      { x: 430, y: 1120, n: 3 }, { x: 1180, y: 300, n: 3 }, // one within a short ride of each village
+      { x: 760, y: 620, n: 3 }, { x: 860, y: 880, n: 3 }, { x: 1470, y: 950, n: 3 },
+    ]) patchAt(flock.x, flock.y, 'sheep', flock.n, 70, 11)
   } else {
     // ---- a fresh meadow: homes in opposite corners, kit guaranteed closish ----
     const jig = () => (rnd() - 0.5) * 0.06
@@ -341,6 +349,11 @@ export function createGame(opts?: { seed?: number }): Game {
         mark(x, y, 16)
         break
       }
+    }
+    // and flocks for a scout to find, placed last for the same reason
+    for (let i = 0; i < 9; i++) {
+      const s2 = anySpot(240, 12)
+      if (s2) patchAt(s2.x, s2.y, 'sheep', 2 + Math.floor(rnd() * 2), 45, 11)
     }
   }
 
@@ -523,7 +536,7 @@ export function entAt(g: Game, x: number, y: number): Ent | null {
     if (e.hidden) continue
     if (e.kind === 'crag') continue // terrain, not a thing to select
     if (e.team !== g.me && e.team !== NEUTRAL && !isVisibleToPlayer(g, e)) continue // can't tap into the fog
-    if ((e.kind === 'deer' || e.kind === 'croc') && g.fog[g.me].visible[fogIndex(g, e.x, e.y)] !== 1) continue // wildlife slips out of sight
+    if ((e.kind === 'deer' || e.kind === 'croc' || e.kind === 'sheep') && g.fog[g.me].visible[fogIndex(g, e.x, e.y)] !== 1) continue // wildlife slips out of sight
     if (e.kind === 'relic' && (e.heldBy !== undefined || e.shrineId !== undefined ||
       g.fog[g.me].explored[fogIndex(g, e.x, e.y)] !== 1)) continue // a relic must be found, and free, to tap
     const slack = isUnit(e) ? 14 : 8
@@ -652,7 +665,7 @@ export function isSpent(e: Ent): boolean {
   if (e.kind === 'tree' || e.kind === 'berrybush' || e.kind === 'goldmine' || e.kind === 'stonequarry') {
     return (e.amount ?? 0) <= 0
   }
-  if (e.kind === 'deer' || e.kind === 'croc') return e.hp <= 0
+  if (e.kind === 'deer' || e.kind === 'croc' || e.kind === 'sheep') return e.hp <= 0
   return false
 }
 
@@ -690,6 +703,10 @@ export function canPlaceAt(g: Game, kind: Kind, x: number, y: number, ents: Ent[
     } else {
       // a carried or enshrined relic travels with its keeper — no ground claim
       if (e.kind === 'relic' && (e.heldBy !== undefined || e.shrineId !== undefined)) continue
+      // Living wildlife wanders off. A sheep grazing on the spot you want your
+      // house is not a reason to refuse the house — and with flocks drifting
+      // about the meadow it would refuse a great many of them.
+      if ((e.kind === 'sheep' || e.kind === 'deer') && e.hp > 0) continue
       // square vs round resource: nearest point on the square to the circle
       const px = Math.max(x - f, Math.min(x + f, e.x))
       const py = Math.max(y - f, Math.min(y + f, e.y))

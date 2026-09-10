@@ -407,6 +407,16 @@ export function handleTap(g: Game, canvas: HTMLCanvasElement, sx: number, sy: nu
     return
   }
 
+  // a scout with a flock at his heels taps your hall: pen them
+  if (hit && hit.team === g.me && hit.kind === 'towncenter' && hit.complete) {
+    const scouts = myUnits.filter(e => e.kind === 'scout')
+    if (scouts.length && g.ents.some(o => o.kind === 'sheep' && o.hp > 0 &&
+      o.herder !== undefined && scouts.some(sc => sc.id === o.herder))) {
+      issue(g, { t: 'unit', p: g.me, ids: scouts.map(sc => sc.id), v: 'herd', target: hit.id })
+      return
+    }
+  }
+
   if (hit && hit.team === g.me) {
     // tapping your own stuff toggles: already selected → deselect
     const i = g.selection.indexOf(hit.id)
