@@ -13,7 +13,7 @@ import { inWater } from './nav'
 import {
   drawTree, drawMine, drawBush, drawQuarry, drawDeer, drawSheep, drawCrag, drawCroc, drawTC, drawHouse, drawBarracks,
   drawLumberCamp, drawMiningCamp, drawMill, drawStable, drawFarm, drawWatchtower, drawArcheryRange, drawSite,
-  drawWall, drawGate, setDecals, baseSkirt,
+  drawWall, drawGate, setDecals, baseSkirt, lean,
   drawAbbeyMill, drawKingsBarracks, drawGuildhall, drawWhiteKeep,
   drawChamberOfCommerce, drawCavalrySchool, drawRoyalVineyard, drawRedPalace,
   drawVillager, drawSwordsman, drawSpearman, drawArcher, drawScout, drawKnight,
@@ -21,8 +21,9 @@ import {
   drawSiegeWorkshop, drawMangonel, drawTrebuchet, drawMuster,
 } from './sprites'
 import { Sprite, atlasFrame, atlasGeneration, atlasRes, atlasClear, stamp } from './atlas'
-import { bakedSprite, stampBaked, shadeSprite, reach, hallSprite, hallFrame } from './baked'
+import { bakedSprite, stampBaked, leanOf, shadeSprite, reach, hallSprite, hallFrame } from './baked'
 import { drawGround, streamTangent, View, Lens } from './ground'
+import { stirEffects, drawGroundEffects, drawAirEffects } from './effects'
 
 // Profiling: phases named in `skip` are left out of the frame, so a harness can
 // time a frame with and without one and read its cost off the difference.
@@ -327,6 +328,7 @@ const shrined = new Map<number, number>()
 const hurt: Ent[] = []
 const byDepth = (a: Ent, b: Ent): number => (a.y + a.r) - (b.y + b.r)
 // backing, healthy, wounded, grave (and every enemy), and the gloss along the top
+const PARTICLE_CEILING = 220
 const BAR_FILL = ['rgba(38, 30, 20, 0.7)', '#8FCB62', '#E3B54A', '#E0705C', 'rgba(255, 255, 255, 0.3)']
 
 // Has the player seen any of the ground this thing's picture stands over? A
@@ -541,6 +543,7 @@ export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
   drawList.sort(byDepth)
   frameStats.culled = culled
   frameStats.drawn = drawList.length
+  if (!skip.has('fx')) stirEffects(g, time, drawList)
 
   // ---- fetch every picture before putting any down ----
   // Baking writes to the atlas pages and drawing reads them; a browser that
@@ -599,8 +602,10 @@ export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
       if (s) stamp(ctx, s, Math.round(A * e.x + E), Math.round(D * e.y + F), k)
     }
     ctx.imageSmoothingEnabled = true
-    ground()
   }
+  // dust, ripples, and what the fallen leave behind
+  if (!skip.has('fx')) { ctx.setTransform(1, 0, 0, 1, 0, 0); drawGroundEffects(ctx, lens, time) }
+  ground()
 
   // selection rings under everything standing
   for (const id of g.selection) {
@@ -630,7 +635,14 @@ export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
     const building = !unit && isBuilding(e)
     if (skip.size && skip.has(e.kind === 'tree' ? 'trees' : unit ? 'units' : building ? (e.kind === 'wall' ? 'walls' : 'bldgs') : 'res')) continue
     const s = drawSprite[i]
-    if (s) {
+    const tip = s && unit ? leanOf(e) : null
+    if (s && tip) {
+      // a rider leaning into the trot: the picture is turned about the hooves
+      stand(e.y); flat = false
+      if (!smooth) { ctx.imageSmoothingEnabled = true; smooth = true }
+      lean(ctx, e, tip[0], tip[1])
+      ctx.drawImage(s.page, s.sx, s.sy, s.sw, s.sh, e.x - s.ox, e.y - s.oy, s.w, s.h)
+    } else if (s) {
       // the common case: a copy of pixels, with no transform to set up at all
       if (!flat) { ctx.setTransform(1, 0, 0, 1, 0, 0); flat = true }
       const soft = k !== 1 || (e.kind === 'tree' && (e.amount ?? 0) > 0)
@@ -652,6 +664,7 @@ export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
   }
   if (!smooth) ctx.imageSmoothingEnabled = true
   setDecals(true)
+  if (!skip.has('fx')) { ctx.setTransform(1, 0, 0, 1, 0, 0); drawAirEffects(ctx, lens, time) }
 
   // Health bars, over the top of everyone so a bar is never hidden behind the
   // man in front — and all of one colour at a time, so a melee's worth of them
@@ -666,7 +679,8 @@ export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
         const w = (building ? 40 : 18) * A
         const X = A * e.x + E - w / 2
         // where the bar hangs, standing up out of the ground at the unit's feet
-        const Y = D * e.y + F - (e.r + (building ? e.r * 0.8 : 22)) * A
+        // (a field lies flat, so its bar sits just past its far edge instead)
+        const Y = D * e.y + F - (e.kind === 'farm' ? e.r * 1.8 * TILT : e.r + (building ? e.r * 0.8 : 22)) * A
         const frac = e.hp / e.maxHp
         if (pass === 0) ctx.rect(Math.round(X - 1.2 * A), Math.round(Y - 1.2 * A), Math.round(w + 2.4 * A), Math.round(5.4 * A))
         else if (pass === 4) ctx.rect(Math.round(X), Math.round(Y), Math.max(2, Math.round(w * frac)), Math.max(1, Math.round(A)))
@@ -723,10 +737,24 @@ export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
 
   // particles: drawn straight in device pixels, so there is no transform per puff
   ctx.setTransform(1, 0, 0, 1, 0, 0)
+  // A big melee throws up dust by the hundred, each puff a large translucent
+  // disc laid over the last — several screens' worth of blending for a cloud
+  // that reads the same at a third the density. Past a ceiling only a share of
+  // them is drawn: the same ones every frame, picked by a number each particle
+  // carries for life, so the thinned cloud doesn't flicker.
+  let airborne = 0
+  for (const p of g.particles) {
+    if (p.x > view.x0 - 30 && p.x < view.x1 + 30 && p.y > view.y0 - 30 && p.y < view.y1 + 120) airborne++
+  }
+  const share = airborne > PARTICLE_CEILING ? PARTICLE_CEILING / airborne : 1
   for (const p of g.particles) {
     if (p.x < view.x0 - 30 || p.x > view.x1 + 30 || p.y < view.y0 - 30 || p.y > view.y1 + 120) continue
+    if (share < 1 && (p.maxLife * 9973 + p.size * 7919) % 1 > share) continue
+    // dust is thin stuff: a dozen puffs over a melee should veil it, not bury it
+    const alpha = (1 - p.life / p.maxLife) * (p.kind === 'puff' ? 0.5 : 0.85)
+    if (alpha < 0.03) continue
     const X = A * p.x + E, Y = D * p.y + F
-    ctx.globalAlpha = Math.max(0, (1 - p.life / p.maxLife) * 0.85)
+    ctx.globalAlpha = alpha
     ctx.fillStyle = p.color
     ctx.beginPath()
     if (p.kind === 'leaf') {

@@ -9,7 +9,8 @@
     "shot": "node scripts/shot.mjs",
     "synth": "node scripts/synth.mjs",
     "audio": "node scripts/synth.mjs && node scripts/audio.mjs",
-    "units": "node scripts/units.mjs shots/units.png"
+    "units": "node scripts/units.mjs shots/units.png",
+    "perf": "node scripts/perf.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.58.2",

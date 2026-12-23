@@ -34,6 +34,7 @@ interface UnitSpec {
   work: [number, number] | null // null: standing still at work looks like idling
   idle: [number, number]
   lean: [number, number]        // factor and cap handed to lean(); [0, 0] for none
+  tip?: boolean                 // tipped when it is put down rather than baked tipped (see below)
   tall: number                  // how high it stands, for the shadow it throws
   girth: number                 // and how wide
 }
@@ -45,8 +46,8 @@ const UNIT: Partial<Record<Kind, UnitSpec>> = {
   swordsman: { ...FOOT, tall: 18, girth: 7 },
   spearman: { ...FOOT, tall: 18, girth: 7 },
   archer: { ...FOOT, tall: 18, girth: 6 },
-  scout: { walk: [12, 8], work: null, idle: [2, 4], lean: [0.45, 0.55], tall: 21, girth: 10 },
-  knight: { walk: [11, 8], work: null, idle: [2, 4], lean: [0.4, 0.5], tall: 23, girth: 11 },
+  scout: { walk: [12, 8], work: null, idle: [2, 4], lean: [0.45, 0.55], tip: true, tall: 21, girth: 10 },
+  knight: { walk: [11, 8], work: null, idle: [2, 4], lean: [0.4, 0.5], tip: true, tall: 23, girth: 11 },
   mangonel: { walk: [9, 6], work: null, idle: [0, 1], lean: [0, 0], tall: 18, girth: 13 },
   trebuchet: { walk: [3, 4], work: null, idle: [3, 4], lean: [0, 0], tall: 30, girth: 14 },
 }
@@ -108,17 +109,23 @@ function pose(kind: Kind, team: number, face: number, moving: boolean, state: En
   proxyT = t
 }
 
-// How far each kind's picture reaches from its feet: [left, up, right, down].
-// Measured rather than written down — every pose the kind can strike is
-// painted over the top of the last into a scratch canvas, once, and the box is
-// whatever got ink on it. A cell cut too small would clip a spear tip; one cut
-// generously wastes atlas, and the atlas is what runs out in a big battle.
-const boxes = new Map<Kind, [number, number, number, number]>()
+// How far a picture reaches from its feet: [left, up, right, down].
+// Measured rather than written down. A cell cut too small would clip a spear
+// tip; one cut generously wastes atlas, and the atlas is what runs out in a
+// big battle. So for each kind, each way it can face and each thing it can be
+// doing, every picture that could go in such a cell is painted over the top of
+// the last into a scratch canvas, once, and the box is whatever got ink on it.
+// A spearman facing left needs room on the left; standing idle, he needs none
+// for the lunge.
+const boxes = new Map<number, [number, number, number, number]>()
 const MEASURE = 112 // half-size of the scratch canvas, in world units
 let scratch: CanvasRenderingContext2D | null = null
+// what a unit can be doing, as far as the room it takes up goes
+const IDLE = 0, WALK = 1, TIPPED = 2, WORK = 3, BLOW = 4
 
-function unitBox(kind: Kind, spec: UnitSpec): [number, number, number, number] {
-  const hit = boxes.get(kind)
+function unitBox(kind: Kind, spec: UnitSpec, face: number, doing: number): [number, number, number, number] {
+  const name = SLOT[kind]! * 16 + doing * 2 + (face > 0 ? 1 : 0)
+  const hit = boxes.get(name)
   if (hit) return hit
   let box: [number, number, number, number] = [36, 62, 36, 16] // if the browser won't let us look
   if (!scratch) {
@@ -132,31 +139,28 @@ function unitBox(kind: Kind, spec: UnitSpec): [number, number, number, number] {
     c.clearRect(0, 0, MEASURE * 2, MEASURE * 2)
     c.setTransform(1, 0, 0, 1, MEASURE, MEASURE)
     const siege = kind === 'mangonel' || kind === 'trebuchet'
-    const extras = siege ? [0, 0.5, 1] : [0]
-    for (const face of [1, -1]) {
-      for (const [moving, state, w] of [
-        [true, 'move', spec.walk[0]], [false, 'gather', spec.work ? spec.work[0] : spec.idle[0]],
-        [false, 'attack', spec.work ? spec.work[0] : spec.idle[0]], [false, 'idle', spec.idle[0]],
-      ] as [boolean, Ent['state'], number][]) {
-        for (let f = 0; f < 4; f++) {
-          const t = w > 0 ? (f / 4) * TAU / w : 0
-          for (const x of extras) {
-            for (const strike of state === 'attack' ? [0, 9] : [0]) {
-              for (const civ of siege ? ['english'] as CivId[] : ['english', 'french'] as CivId[]) {
-                const cd = siege ? x * (kind === 'mangonel' ? 4 : 7) : strike
-                for (const variant of [0, 1]) {
-                  // variant 1: everything optional switched on (a load, a relic, a planted
-                  // frame) — and, for a walker, tipped as far as it ever tips
-                  const tilt = moving ? (variant ? 1 : -1) * spec.lean[1] : 0
-                  pose(kind, 0, face, moving, state, cd, variant ? 10 : 0, variant ? 'gold' : 'wood',
-                    variant ? 3 : 0, variant === 1, civ, true, t, tilt)
-                  paintUnit(c)
-                  if (variant && kind === 'villager') {
-                    pose(kind, 0, face, moving, state, cd, 10, 'wood', 0, false, civ, true, t)
-                    paintUnit(c)
-                  }
-                }
-              }
+    const moving = doing === WALK || doing === TIPPED
+    const state: Ent['state'] = doing === BLOW ? 'attack' : doing === WORK ? 'gather' : moving ? 'move' : 'idle'
+    const w = moving ? spec.walk[0] : doing === IDLE || !spec.work ? spec.idle[0] : spec.work[0]
+    const tilts = doing === TIPPED ? [-spec.lean[1], spec.lean[1]] : [0]
+    for (let f = 0; f < 4; f++) {
+      const t = w > 0 ? (f / 4) * TAU / w : 0
+      for (const civ of siege ? ['english'] as CivId[] : ['english', 'french'] as CivId[]) {
+        for (const tilt of tilts) {
+          for (const x of siege ? [0, 0.5, 1] : [0]) {
+            const cd = siege ? x * (kind === 'mangonel' ? 4 : 7) : doing === BLOW ? 9 : 0
+            // bare-handed; then with everything optional switched on (a load of
+            // gold, a relic held high, a frame planted); then, for a villager,
+            // the other load, which is carried differently
+            pose(kind, 0, face, moving, state, cd, 0, 'wood', 0, false, civ, true, t, tilt)
+            paintUnit(c)
+            pose(kind, 0, face, moving, state, cd, 10, 'gold', 3, true, civ, true, t, tilt)
+            paintUnit(c)
+            if (kind === 'villager') {
+              pose(kind, 0, face, moving, state, cd, 10, 'wood', 0, false, civ, true, t, tilt)
+              paintUnit(c)
+              // and a worker building swings the same tool as one gathering
+              if (doing === WORK) { pose(kind, 0, face, moving, 'build', cd, 0, 'wood', 0, false, civ, true, t, tilt); paintUnit(c) }
             }
           }
         }
@@ -178,14 +182,14 @@ function unitBox(kind: Kind, spec: UnitSpec): [number, number, number, number] {
       if (x1 >= 0) box = [MEASURE - x0 + 2, MEASURE - y0 + 2, x1 + 1 - MEASURE + 2, y1 + 1 - MEASURE + 2]
     } catch { /* a tainted or refused read: keep the generous box */ }
   }
-  boxes.set(kind, box)
+  boxes.set(name, box)
   return box
 }
 
-/** The measured box for a unit kind — exposed so the playtest can check nothing is clipped. */
+/** The measured box for a unit kind standing idle, facing right — for the playtest. */
 export function unitExtent(kind: Kind): [number, number, number, number] | null {
   const spec = UNIT[kind]
-  return spec ? unitBox(kind, spec) : null
+  return spec ? unitBox(kind, spec, 1, IDLE) : null
 }
 
 function unitSprite(g: Game, e: Ent, t: number): Sprite | null {
@@ -227,23 +231,25 @@ function unitSprite(g: Game, e: Ent, t: number): Sprite | null {
     extra = q | (planted << 4)
     cd = (q / 8) * 7
   }
-  // The lean into a stride, in five steps from full tilt one way to full tilt
-  // the other. A company marching together shares a heading, so in practice
-  // this costs a handful of extra pictures, and saves turning every one of
-  // them by hand on every frame.
-  let step = 2
-  if (moving && spec.lean[0] > 0 && e.heading !== undefined) {
+  // The lean into a stride. For anyone on foot it is baked: upright, or tipped
+  // fully one way or the other — fourteen degrees, so the step between them
+  // doesn't show, and a company marching together shares the one picture. A
+  // horse tips much further and by degrees, and there are fewer horses, so
+  // riders are turned as they are put down instead (see leanOf).
+  let step = 1
+  if (moving && spec.lean[0] > 0 && !spec.tip && e.heading !== undefined) {
     const f = face ? 1 : -1
     const rel = Math.atan2(Math.sin(e.heading), f * Math.cos(e.heading))
-    const tilt = Math.max(-spec.lean[1], Math.min(spec.lean[1], rel * spec.lean[0]))
-    step = Math.round((f * tilt / spec.lean[1]) * 2) + 2
+    const lean = Math.max(-spec.lean[1], Math.min(spec.lean[1], rel * spec.lean[0]))
+    step = Math.round(f * lean / spec.lean[1]) + 1
   }
-  const tilt = ((step - 2) / 2) * spec.lean[1]
+  const tilt = (step - 1) * spec.lean[1]
   const team = e.team === 1 ? 1 : 0
   const key = SLOT[e.kind]! * SHIFT +
     (team | ((civ === 'english' ? 0 : 1) << 1) | ((champ ? 1 : 0) << 2) | (face << 3) |
       (mode << 4) | (frame << 6) | (strike << 9) | (extra << 10) | (step << 15))
-  const b = unitBox(e.kind, spec)
+  const b = unitBox(e.kind, spec, face ? 1 : -1,
+    moving ? (step !== 1 ? TIPPED : WALK) : strike ? BLOW : mode === 2 ? WORK : IDLE)
   return sprite(key, b[0], b[1], b[2], b[3], c => {
     // any state of the same family paints the same; attack must stay attack
     pose(e.kind, e.team, face ? 1 : -1, moving,
@@ -425,6 +431,12 @@ export function bakedSprite(g: Game, e: Ent, t: number): Sprite | null {
   return still(e)
 }
 
+/** For a unit that is tipped as it is put down: the factor and cap for lean(), or null. */
+export function leanOf(e: Ent): [number, number] | null {
+  const spec = UNIT[e.kind]
+  return spec && spec.tip && e.stepped && e.heading !== undefined ? spec.lean : null
+}
+
 /**
  * Put an entity's baked picture down with its ground point on device pixel
  * (X, Y). The context must be untransformed. A standing tree rides the wind
@@ -544,12 +556,17 @@ export function shadeSprite(e: Ent): Sprite | null {
     })
 }
 
-/** How far a kind's picture reaches from its ground point: [sideways, up, down]. */
+/**
+ * How far a kind's picture reaches from its ground point: [sideways, up, down].
+ * The same array is handed back every time — read it and let it go; this is
+ * asked of every entity on the map every frame, and a frame shouldn't allocate.
+ */
+const REACH: [number, number, number] = [0, 0, 0]
 export function reach(e: Ent, foot: number): [number, number, number] {
-  const spec = UNIT[e.kind]
-  if (spec) return [44, 70, 22]
-  if (e.kind === 'tree') return [56, 60, 30]
-  if (foot > 0) return [foot * 2.2 + 60, Math.max(110, foot * 4.6), foot * 1.2 + 30]
-  if (e.kind === 'crag') return [e.r * 2.6 + 10, e.r * 1.3 + 8, e.r + 10]
-  return [70, 44, 30]
+  if (UNIT[e.kind]) { REACH[0] = 44; REACH[1] = 70; REACH[2] = 22 }
+  else if (e.kind === 'tree') { REACH[0] = 56; REACH[1] = 60; REACH[2] = 30 }
+  else if (foot > 0) { REACH[0] = foot * 2.2 + 60; REACH[1] = Math.max(110, foot * 4.6); REACH[2] = foot * 1.2 + 30 }
+  else if (e.kind === 'crag') { REACH[0] = e.r * 2.6 + 10; REACH[1] = e.r * 1.3 + 8; REACH[2] = e.r + 10 }
+  else { REACH[0] = 70; REACH[1] = 44; REACH[2] = 30 }
+  return REACH
 }

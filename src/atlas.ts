@@ -33,7 +33,10 @@ const SHELF = 8            // shelves come in multiples of this height
 const CAP = 4              // never bake finer than this many pixels per world unit
 const BUCKETS = [1, 1.5, 2, 2.5, 3, 4]
 const SETTLE = 10          // frames the zoom must hold still before we commit to it
-const BAKES_PER_FRAME = 24 // past this, paint live and try again next frame
+// A bake costs about what painting the thing live would have, and anything
+// not baked this frame is painted live this frame anyway — so there is nothing
+// to be saved by rationing them. This is only a stop on something going wrong.
+const BAKES_PER_FRAME = 1200
 
 interface Shelf { page: number; y: number; h: number; x: number }
 interface Page { c: HTMLCanvasElement; g: CanvasRenderingContext2D; y: number }
@@ -41,6 +44,13 @@ interface Page { c: HTMLCanvasElement; g: CanvasRenderingContext2D; y: number }
 let res = 0
 let lastScale = 0
 let still = 0
+// If the atlas fills and has to be emptied twice in quick succession, the
+// scene simply holds more pictures than there is room for at this sharpness.
+// Rather than empty it over and over — repainting everything each time, which
+// is the very cost it exists to avoid — it steps down to a coarser bake.
+let thrift = 1          // 1, 0.75, 0.5: the share of full sharpness we can afford
+let frameNo = 0
+let lastFull = -1e9
 const sprites = new Map<number, Sprite>()
 const pages: Page[] = []
 let shelves: Shelf[] = []
@@ -52,8 +62,20 @@ let generation = 0
 export function atlasRes(): number { return res }
 
 /** How full the atlas is — for the debug readout and the playtest. */
-export function atlasStats(): { sprites: number; pages: number; res: number } {
-  return { sprites: sprites.size, pages: pages.length, res }
+export function atlasStats(): { sprites: number; pages: number; res: number; thrift: number; ink: number; bySlot: Record<number, [number, number]> } {
+  // ink: pixels actually inside cells, as a share of the pages opened
+  let ink = 0
+  const bySlot: Record<number, [number, number]> = {}
+  for (const [key, s] of sprites) {
+    const px = (s.sw + 2) * (s.sh + 2)
+    ink += px
+    const slot = Math.floor(key / (1 << 20))
+    const at = bySlot[slot] ?? (bySlot[slot] = [0, 0])
+    at[0]++; at[1] += Math.round(px / 1000)
+  }
+  let open = 0
+  for (const p of pages) open += p.y > 0 ? PAGE * PAGE : 0
+  return { sprites: sprites.size, pages: pages.length, res, thrift, ink: open ? +(ink / open).toFixed(2) : 0, bySlot }
 }
 
 /**
@@ -86,9 +108,10 @@ function clearAll(): void {
 export function atlasFrame(scale: number): void {
   bakesLeft = BAKES_PER_FRAME
   resetThisFrame = false
+  frameNo++
   if (scale === lastScale) still++
   else { still = 0; lastScale = scale }
-  const exact = Math.min(scale, CAP)
+  const exact = Math.min(scale, CAP) * thrift
   if (res === 0) { res = exact; return }
   if (still >= SETTLE) {
     if (res !== exact) { res = exact; clearAll() }
@@ -150,6 +173,11 @@ export function sprite(key: number, left: number, up: number, right: number, dow
     // on screen comes straight back, and whatever isn't was the dead weight.
     if (resetThisFrame) return null
     resetThisFrame = true
+    if (frameNo - lastFull < 600 && thrift > 0.5) {
+      thrift -= 0.25
+      res = Math.min(lastScale, CAP) * thrift
+    }
+    lastFull = frameNo
     clearAll()
     at = alloc(sw + 2, sh + 2)
     if (!at) return null
@@ -192,7 +220,7 @@ export function repaint(s: Sprite, paint: (g: CanvasRenderingContext2D) => void)
 }
 
 /** Empty the atlas — a new world has been dealt and none of the old pictures belong to it. */
-export function atlasClear(): void { clearAll() }
+export function atlasClear(): void { thrift = 1; lastFull = -1e9; res = 0; clearAll() }
 
 /** Put a sprite down with its origin at (x, y), in whatever space the context is in. */
 export function blit(ctx: CanvasRenderingContext2D, s: Sprite, x: number, y: number): void {

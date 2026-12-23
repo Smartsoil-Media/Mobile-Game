@@ -533,6 +533,11 @@ nearly everything is painted **once** and thereafter copied.
 - **Fog of war** eases in and out a cell at a time instead of snapping, is
   feathered so its edge is cloud rather than staircase, and is laid only over
   the parts of the screen that have any.
+- **Small life** (`src/effects.ts`): leaves coming down off the broadleaves,
+  dust behind hooves and siege wheels, rings spreading round anyone wading a
+  ford, a dropped shield where a soldier fell, flames and smoke on a building
+  below half strength. All of it is the renderer's own and never touches the
+  simulation, so it rolls its own dice.
 - **The light** (the haze toward the horizon, the low sun, the darkened
   corners) is a layer over the canvas that the browser composites, not
   something the game paints.
@@ -549,14 +554,18 @@ ratio (the worst case: a phone's GPU does the copying far faster than this):
 
 | Scene | Before | After |
 | --- | --- | --- |
-| Opening view | 21 ms/frame | 9 ms |
-| Whole map, zoomed out | 16 ms | 7 ms |
-| Battle, 170 units on screen | 46 ms | 17 ms |
-| Village, 30 buildings | 30 ms | 9 ms |
+| Opening view | 21 ms/frame | 7 ms |
+| Whole map, zoomed out | 16 ms | 6 ms |
+| Battle, 170 units on screen | 46 ms | 18 ms |
+| Village, 30 buildings | 30 ms | 8 ms |
 | Simulation tick, 160 units crossing a big map | 4.4 ms | 1.7 ms |
 
-`window.__game.paintCost()`, `tickCost()` and `renderStats()` report these
-from any running game.
+`npm run perf` repeats these against the current build in under a minute, and
+checks what the renderer and the simulation promise while it is there: that
+only what is on screen is drawn, that it comes out of the atlas, that the
+caches stay inside their budgets, and that two runs of the same battle agree
+to the bit. `window.__game.paintCost()`, `tickCost()` and `renderStats()`
+report the same from any running game.
 
 ## Development
 
@@ -564,6 +573,7 @@ from any running game.
 npm install
 npm run build   # bundles src/ into dist/index.html + dist/artifact.html
 npm run shot    # headless playtest + screenshots (PW_EXECUTABLE=/path/to/chromium if needed)
+npm run perf    # frame and tick cost, plus renderer and determinism checks
 npm run audio   # re-render and re-encode the sound bank (needs ffmpeg-static)
 ```
 
@@ -582,6 +592,7 @@ npm run audio   # re-render and re-encode the sound bank (needs ffmpeg-static)
 | `src/ground.ts` | The ground, painted once into tiles |
 | `src/atlas.ts` | The sprite atlas: pages, cells, scale |
 | `src/baked.ts` | What goes in the atlas, and how each thing is keyed |
+| `src/effects.ts` | Leaves, dust, ripples, the fallen — cosmetic only |
 | `src/nav.ts` | Pathfinding grid and water |
 | `src/net.ts`, `src/rtc.ts` | The command layer, lockstep, and the link between two players |
 | `src/input.ts` | Touch input: tap/drag/pinch, command dispatch |
