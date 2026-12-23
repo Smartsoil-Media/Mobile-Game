@@ -44,6 +44,22 @@ html, body {
   display: block;
 }
 
+/* The light the meadow sits in. Distance in this view is up the screen, so a
+   pale haze that strengthens toward the top pushes the far ground back; a warm
+   bloom in the upper left is the low western sun every shadow falls away
+   from; and the corners darken a little so the eye settles in the middle.
+   None of it ever changes, so it lives here, over the canvas, where the
+   compositor blends it for nothing instead of the game painting it each frame. */
+#light {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(95% 85% at 8% 0%, rgba(255, 232, 178, 0.20), rgba(255, 232, 178, 0.06) 45%, rgba(255, 232, 178, 0) 70%),
+    linear-gradient(to bottom, rgba(196, 210, 210, 0.20), rgba(196, 210, 210, 0.07) 38%, rgba(196, 210, 210, 0) 72%),
+    radial-gradient(ellipse 80% 80% at 50% 52%, rgba(20, 28, 20, 0) 50%, rgba(20, 28, 20, 0.24) 100%);
+}
+
 /* ---- top resource bar ---- */
 #hud-top {
   position: absolute;

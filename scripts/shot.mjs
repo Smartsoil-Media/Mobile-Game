@@ -6,6 +6,10 @@ import { resolve } from 'node:path'
 
 mkdirSync('shots', { recursive: true })
 
+// The build under test. GAME=some/copy.html runs the suite against a snapshot,
+// so the working tree can be rebuilt while a ten-minute run is in flight.
+const GAME = process.env.GAME || 'dist/index.html'
+
 // Wait until the game's own clock advances — immune to rAF throttling of
 // background pages, which makes wall-clock waits under-deliver sim time.
 async function waitSim(pg, simSeconds, timeoutMs = 60000) {
@@ -55,7 +59,7 @@ const page = await browser.newPage({
 page.on('console', m => { if (m.type() === 'error') console.log('PAGE ERROR:', m.text()) })
 page.on('pageerror', e => console.log('PAGE EXCEPTION:', e.message))
 
-await page.goto('file://' + resolve('dist/index.html') + '?map=classic')
+await page.goto('file://' + resolve(GAME) + '?map=classic')
 await page.evaluate(() => window.__game.allowPortrait()) // suite drives portrait viewports
 await page.waitForTimeout(600)
 await page.screenshot({ path: 'shots/1-start.png' })
@@ -327,7 +331,7 @@ if (final?.over !== 'win') throw new Error('did not reach victory: ' + JSON.stri
 // 4) fresh page: the enemy AI builds a real economy and army from the same start
 const page3 = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true })
 await page3.bringToFront()
-await page3.goto('file://' + resolve('dist/index.html') + '?map=classic')
+await page3.goto('file://' + resolve(GAME) + '?map=classic')
 await page3.evaluate(() => window.__game.allowPortrait())
 await startGame(page3)
 await page3.evaluate(() => {
@@ -2405,8 +2409,17 @@ if (!houseDone) throw new Error('house never completed with two builders')
 const villTap = await page3.evaluate(() => {
   const g = window.__game.state
   window.__game.setSpeed(1)
-  // the two house-builders are standing together at the finished house
+  // Two villagers standing together at the finished house. Its builders are
+  // usually still there — but a builder who was pulled off an older job walks
+  // back to it once the roof is on, and whether these two had one depends on
+  // everything the tests before this happened to do. So stand a pair there.
   const house = g.ents.find(e => e.team === 0 && e.kind === 'house' && e.complete)
+  const byHouse = (a, b) => Math.hypot(a.x - house.x, a.y - house.y) - Math.hypot(b.x - house.x, b.y - house.y)
+  g.ents.filter(e => e.team === 0 && e.kind === 'villager' && !e.hidden).sort(byHouse).slice(0, 2)
+    .forEach((v, i) => {
+      v.x = house.x - 22 + i * 44; v.y = house.y + 64
+      v.state = 'idle'; v.job = null; v.path = null; v.targetId = undefined; v.carry = 0
+    })
   const near = g.ents.filter(e => e.team === 0 && e.kind === 'villager' &&
     Math.hypot(e.x - house.x, e.y - house.y) < 120)
   const v = near[0]
@@ -2741,7 +2754,25 @@ if (crewResult.onFarm > 1) throw new Error('two villagers worked the same farm')
   const buildable = await page3.evaluate(() => {
     const g = window.__game.state
     const sh = g.ents.find(e => e.kind === 'sheep' && e.hp > 0)
-    return sh ? window.__game.canPlaceAt('house', sh.x, sh.y) : null
+    if (!sh) return null
+    // Wherever it has wandered to may be hard by a tree, which vetoes a house
+    // for reasons of its own. The question is whether the SHEEP does — so
+    // stand it on ground a house is known to fit on, and ask again.
+    const tc = g.ents.find(e => e.team === 0 && e.kind === 'towncenter')
+    let spot = null
+    for (let ring = 140; ring < 720 && !spot; ring += 40) {
+      for (let a = 0; a < Math.PI * 2 && !spot; a += 0.4) {
+        const x = Math.round((tc.x + Math.cos(a) * ring) / 16) * 16
+        const y = Math.round((tc.y + Math.sin(a) * ring) / 16) * 16
+        if (window.__game.canPlaceAt('house', x, y)) spot = { x, y }
+      }
+    }
+    if (!spot) return null
+    const was = { x: sh.x, y: sh.y }
+    sh.x = spot.x; sh.y = spot.y
+    const ok = window.__game.canPlaceAt('house', spot.x, spot.y)
+    sh.x = was.x; sh.y = was.y
+    return ok
   })
   console.log('can build where a sheep grazes:', buildable)
   if (buildable === false) throw new Error('a sheep should not be able to veto a house')
@@ -3257,11 +3288,22 @@ await page3.waitForTimeout(500) // stay outside the double-tap window
 await page3.tap('#game', { position: fxSetup.pos }) // the Town Hall: an entity flash
 await page3.waitForTimeout(120)
 const tapEnt = await page3.evaluate(() => window.__game.state.taps.map(t => t.ent))
-await page3.evaluate(() => {
+const bare = await page3.evaluate(() => {
   const g = window.__game.state
   g.selection = []
-  g.camera.x = 1050; g.camera.y = 620 // open corridor meadow
+  // The open corridor meadow — but sheep and deer wander, and how far they have
+  // got depends on how long the tests before this one took. Look for ground
+  // with nothing standing near it rather than trusting one spot to be empty.
+  let spot = { x: 1050, y: 620 }
+  search: for (let ring = 0; ring < 420; ring += 40) {
+    for (let a = 0; a < Math.PI * 2; a += Math.PI / 6) {
+      const x = 1050 + Math.cos(a) * ring, y = 620 + Math.sin(a) * ring
+      if (g.ents.every(e => e.hidden || Math.hypot(e.x - x, e.y - y) > e.r + 70)) { spot = { x, y }; break search }
+    }
+  }
+  g.camera.x = spot.x; g.camera.y = spot.y
   g.uiDirty = true
+  return spot
 })
 await page3.waitForTimeout(500)
 await page3.tap('#game', { position: fxSetup.pos }) // bare grass: a ground mark
@@ -3269,7 +3311,13 @@ await page3.waitForTimeout(120)
 const tapGround = await page3.evaluate(() => window.__game.state.taps.map(t => t.ent))
 console.log('tap feedback:', { entTaps: tapEnt, groundTaps: tapGround })
 if (!tapEnt.includes(true)) throw new Error('tapping a thing did not flash it')
-if (!tapGround.includes(false)) throw new Error('tapping the meadow left no mark')
+if (!tapGround.includes(false)) {
+  const under = await page3.evaluate(p => {
+    const g = window.__game.state
+    return g.ents.filter(e => Math.hypot(e.x - p.x, e.y - p.y) < 90).map(e => `${e.kind}@${Math.round(e.x)},${Math.round(e.y)}`)
+  }, bare)
+  throw new Error('tapping the meadow left no mark — nearby: ' + under.join(' '))
+}
 
 // 18.8) minimap alerts: when your unit takes hits, a ping appears
 const pingSetup = await page3.evaluate(() => {
@@ -3307,7 +3355,7 @@ await waitSim(page3, 1)
     await pg.evaluate(() => window.__game.allowPortrait())
     return pg
   }
-  const base = 'file://' + resolve('dist/index.html') + '?map=classic'
+  const base = 'file://' + resolve(GAME) + '?map=classic'
   const H = await at('host', base)
   await H.fill('#login-name', 'Host'); await H.tap('#login-go'); await H.waitForTimeout(150)
   await H.tap('#menu-multi'); await H.waitForTimeout(150)
@@ -3351,7 +3399,7 @@ await waitSim(page3, 1)
   const seat = async name => {
     const pg = await browser.newPage({ viewport: { width: 844, height: 390 }, hasTouch: true })
     pg.on('pageerror', e => console.log(name, 'PAGE:', e.message))
-    await pg.goto('file://' + resolve('dist/index.html') + '?map=classic')
+    await pg.goto('file://' + resolve(GAME) + '?map=classic')
     await pg.waitForFunction(() => !!window.__game)
     await pg.evaluate(() => window.__game.allowPortrait())
     return pg
@@ -3430,7 +3478,7 @@ await waitSim(page3, 1)
 {
   const seat = async (me, them) => {
     const pg = await browser.newPage({ viewport: { width: 844, height: 390 }, hasTouch: true })
-    await pg.goto('file://' + resolve('dist/index.html') + '?map=classic')
+    await pg.goto('file://' + resolve(GAME) + '?map=classic')
     await pg.waitForFunction(() => !!window.__game)
     await pg.evaluate(() => window.__game.allowPortrait())
     await pg.evaluate(([m, t]) => {
@@ -3553,7 +3601,7 @@ await waitSim(page3, 1)
 // playable from either end of the board.
 {
   const away = await browser.newPage({ viewport: { width: 844, height: 390 }, deviceScaleFactor: 2, hasTouch: true })
-  await away.goto('file://' + resolve('dist/index.html') + '?map=classic')
+  await away.goto('file://' + resolve(GAME) + '?map=classic')
   await away.waitForFunction(() => !!window.__game)
   await away.evaluate(() => { window.__game.allowPortrait(); window.__game.start() })
   await away.waitForTimeout(300)
@@ -3608,7 +3656,7 @@ await waitSim(page3, 1)
 // stepping the same orders would drift apart and the match would be a lie.
 {
   const other = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true })
-  await other.goto('file://' + resolve('dist/index.html') + '?map=classic')
+  await other.goto('file://' + resolve(GAME) + '?map=classic')
   await other.evaluate(() => window.__game.allowPortrait())
   for (const seed of [7, 2026]) {
     const runA = await page3.evaluate(s2 => window.__game.trace(s2, 900, 150), seed)
@@ -3676,7 +3724,7 @@ if (kitDiff.archer < 25)
 
 // 18.9) the main menu and the French: banner picking, feudal knights, the School
 const pageF = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true })
-await pageF.goto('file://' + resolve('dist/index.html') + '?map=classic')
+await pageF.goto('file://' + resolve(GAME) + '?map=classic')
 await pageF.evaluate(() => window.__game.allowPortrait())
 // the way in starts at the name card, not the mode card
 if (!(await pageF.isVisible('#menu-login'))) throw new Error('the sign-in card should come first')
@@ -3799,7 +3847,7 @@ await pageF.close()
 // 18.95) picking the other ground actually deals a different world, and the
 // name you signed in with is waiting for you next visit
 const pageM = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true })
-await pageM.goto('file://' + resolve('dist/index.html') + '?map=classic')
+await pageM.goto('file://' + resolve(GAME) + '?map=classic')
 await pageM.evaluate(() => window.__game.allowPortrait())
 await pageM.fill('#login-name', 'Bracken')
 await pageM.tap('#login-go')
@@ -3830,7 +3878,7 @@ if (rolled.tcs !== 2 || rolled.vills < 3) throw new Error('the fresh world came 
 if (rolled.aiLevel !== 'easy') throw new Error('re-dealing the world should not forget the difficulty pick')
 if (!rolled.camInside) throw new Error('the camera should be sitting in the new world')
 // the name is remembered for next time
-await pageM.goto('file://' + resolve('dist/index.html') + '?map=classic')
+await pageM.goto('file://' + resolve(GAME) + '?map=classic')
 await pageM.evaluate(() => window.__game.allowPortrait())
 await pageM.waitForTimeout(200)
 const remembered = await pageM.evaluate(() => document.getElementById('login-name')?.value ?? '')
@@ -3840,7 +3888,7 @@ await pageM.close()
 
 // landscape: the whole HUD fits and the game actually plays sideways
 const page2 = await browser.newPage({ viewport: { width: 844, height: 390 }, deviceScaleFactor: 2, hasTouch: true })
-await page2.goto('file://' + resolve('dist/index.html') + '?map=classic')
+await page2.goto('file://' + resolve(GAME) + '?map=classic')
 await page2.bringToFront()
 // in landscape the rotate prompt must NOT be up
 if (await page2.isVisible('#rotate-overlay')) throw new Error('rotate prompt showing in landscape')
@@ -3893,10 +3941,13 @@ if (!(await page2.isVisible('#rotate-overlay'))) throw new Error('rotate prompt 
 await page2.evaluate(() => window.__game.allowPortrait()) // drop the prompt for the remaining checks
 const rotated = await page2.evaluate(() => {
   const c = document.getElementById('game')
-  const dpr = window.devicePixelRatio || 1
+  // the game backs its canvas at the screen's pixel ratio or, on a device that
+  // can't keep up, a step below it — so ask it which, rather than assume
+  const dpr = window.__game.renderStats().scale
   return {
     healed: c.width === Math.round(c.clientWidth * dpr) &&
       c.height === Math.round(c.clientHeight * dpr),
+    scale: dpr,
   }
 })
 console.log('rotation self-heal:', rotated)
@@ -3930,7 +3981,7 @@ if (!noVoid.inside) throw new Error('camera can still see beyond the fog rim')
 // 19) random maps: every roll is a big fresh world where both homes get their kit
 for (const seed of [7, 13, 2026]) {
   const pg = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true })
-  await pg.goto('file://' + resolve('dist/index.html') + '?map=' + seed)
+  await pg.goto('file://' + resolve(GAME) + '?map=' + seed)
   await pg.evaluate(() => window.__game.allowPortrait())
   const inv = await pg.evaluate(() => {
     const g = window.__game.state
@@ -3991,8 +4042,13 @@ for (const seed of [7, 13, 2026]) {
     }
     const before = bluePixels()
     g.fog[g.me].explored.fill(1)
-    return new Promise(res => requestAnimationFrame(() => requestAnimationFrame(() =>
-      res({ before, after: bluePixels() }))))
+    // the minimap is repainted every few frames rather than every one, so
+    // give it long enough to have come round again
+    return new Promise(res => {
+      let frames = 0
+      const tick = () => { if (++frames < 8) requestAnimationFrame(tick); else res({ before, after: bluePixels() }) }
+      requestAnimationFrame(tick)
+    })
   })
   console.log(`river reveal (seed ${seed}):`, riverReveal)
   if (riverReveal.before > 0) throw new Error('the minimap leaks the river before it is found')
@@ -4009,7 +4065,7 @@ for (const seed of [7, 13, 2026]) {
 // two different seeds must not deal the same map
 const layoutOf = async seed => {
   const pg = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true })
-  await pg.goto('file://' + resolve('dist/index.html') + '?map=' + seed)
+  await pg.goto('file://' + resolve(GAME) + '?map=' + seed)
   const sig = await pg.evaluate(() => {
     const g = window.__game.state
     return g.ents.filter(e => e.kind === 'goldmine').map(e => `${Math.round(e.x)},${Math.round(e.y)}`).join(';')
@@ -4025,7 +4081,7 @@ console.log('random map invariants hold')
 // decoded buffers directly and watch the queue the sim writes into.
 {
   const pgA = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true })
-  await pgA.goto('file://' + resolve('dist/index.html') + '?map=classic')
+  await pgA.goto('file://' + resolve(GAME) + '?map=classic')
   await pgA.evaluate(() => window.__game.allowPortrait())
   await pgA.evaluate(() => window.__game.unlockAudio())
   await pgA.waitForFunction(() => window.__game.audio().ready, null, { timeout: 30000 })

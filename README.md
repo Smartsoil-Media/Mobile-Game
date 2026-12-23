@@ -14,9 +14,13 @@ villagers and resources, a real economy, and attacks that grow bolder.
 
 Everything — world, units, buildings, art — is drawn in code on an HTML5 canvas.
 No image assets, no frameworks. The whole game bundles into a single HTML file.
-The meadow itself is alive: mixed woods (oaks, pines, pale birches), pebble
-clusters, toadstool rings and clover, butterflies looping in the sunlight,
-worn earth trodden around every standing building, and deer grazing the wilds.
+The meadow itself is alive: mixed woods (round oaks, tall ashes, spreading
+limes, pines and pale birches) standing in their own shade and leaf litter,
+grass that runs lush in the hollows and straw-dry on the rises, tufts,
+wildflowers, pebbles, toadstool rings and clover, butterflies looping in the
+sunlight, worn earth trodden around every standing building, and deer grazing
+the wilds. One low western sun lights all of it: every shadow on the map falls
+east.
 
 ## The map
 
@@ -500,6 +504,60 @@ Long tails cost real bytes: `bell`, `ageup`, `victory` and `defeat` are encoded
 at 48 kbps and everything else at 32, and together they are about a third of the
 bank's size. Trim recordings to the table above before dropping them in.
 
+## How it's drawn, and why it's quick
+
+Every picture in the game is still a handful of canvas paths written in code.
+What changed is how often they are drawn. Painting two hundred soldiers, sixty
+trees and a village from scratch sixty times a second is most of a phone's
+frame budget, and almost none of it differs from the frame before — so now
+nearly everything is painted **once** and thereafter copied.
+
+- **The ground is baked into tiles** (`src/ground.ts`). Grass, the lie of the
+  land, forest floor, flowers and pebbles, the stream bed, the yard under each
+  building and the shade of every tree and rock are painted into 512-pixel
+  tiles as the camera comes to need them, a couple a frame, with one tile kept
+  ready ahead of a pan. A tile is repainted only when something that marks the
+  ground changes — a tree comes down, a house goes up.
+- **Everything standing comes out of a sprite atlas** (`src/atlas.ts`,
+  `src/baked.ts`). A sprite is keyed by what changes how it *looks* — a
+  swordsman's team, kit, facing, lean and which frame of his stride he is on —
+  so two hundred soldiers share a few dozen pictures. Buildings get a cell
+  each and are repainted about eight times a second, which is plenty for a
+  flag or a thread of smoke.
+- **Both are baked at exactly the scale on screen**, so putting one down is a
+  straight copy of pixels: nothing is resampled, which is both the sharpest a
+  sprite can be and the cheapest way to draw one. A pinch stretches what is
+  there and re-bakes once the fingers stop.
+- **Only what the camera can see is touched**, and nothing under never-seen
+  fog is drawn at all.
+- **Fog of war** eases in and out a cell at a time instead of snapping, is
+  feathered so its edge is cloud rather than staircase, and is laid only over
+  the parts of the screen that have any.
+- **The light** (the haze toward the horizon, the low sun, the darkened
+  corners) is a layer over the canvas that the browser composites, not
+  something the game paints.
+- **Resolution follows the frame rate.** The canvas is backed at the screen's
+  own pixel ratio while the device holds its frame rate there, and steps down
+  a rung at a time when it can't.
+- **The simulation** files everything that never moves in a coarse grid, so a
+  walker steering round obstacles looks at the trees near it rather than at
+  every tree on the map. The answers are identical to the full scan — the
+  same checksums, tick for tick — because lockstep depends on that.
+
+Measured in headless Chromium's software rasteriser at 844×390, 2× pixel
+ratio (the worst case: a phone's GPU does the copying far faster than this):
+
+| Scene | Before | After |
+| --- | --- | --- |
+| Opening view | 21 ms/frame | 9 ms |
+| Whole map, zoomed out | 16 ms | 7 ms |
+| Battle, 170 units on screen | 46 ms | 17 ms |
+| Village, 30 buildings | 30 ms | 9 ms |
+| Simulation tick, 160 units crossing a big map | 4.4 ms | 1.7 ms |
+
+`window.__game.paintCost()`, `tickCost()` and `renderStats()` report these
+from any running game.
+
 ## Development
 
 ```bash
@@ -520,7 +578,12 @@ npm run audio   # re-render and re-encode the sound bank (needs ffmpeg-static)
 | `src/world.ts` | Map generation, spawning, shared queries |
 | `src/sim.ts` | Fixed-timestep simulation: gathering, combat, construction, enemy raids |
 | `src/sprites.ts` | Cosy storybook art, all canvas vector drawing |
-| `src/render.ts` | Camera, meadow ground, draw loop |
+| `src/render.ts` | Camera, the draw loop, fog of war, effects |
+| `src/ground.ts` | The ground, painted once into tiles |
+| `src/atlas.ts` | The sprite atlas: pages, cells, scale |
+| `src/baked.ts` | What goes in the atlas, and how each thing is keyed |
+| `src/nav.ts` | Pathfinding grid and water |
+| `src/net.ts`, `src/rtc.ts` | The command layer, lockstep, and the link between two players |
 | `src/input.ts` | Touch input: tap/drag/pinch, command dispatch |
 | `src/ui.ts` | DOM HUD: resource pills, command dock, hints, overlays |
 | `src/audio.ts` | The mixer: decoding, panning, throttling, mute |

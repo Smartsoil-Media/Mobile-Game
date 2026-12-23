@@ -3,7 +3,9 @@ import { Game, Kind, Buildable, Ent, BUILDINGS, checksum } from './data'
 import { createGame, resetGame, spawn, canPlaceAt, placementCells, gateSnap, wallsUnderGate, fogIndex } from './world'
 import { findPath, inWater } from './nav'
 import { update } from './sim'
-import { render } from './render'
+import { render, skip as renderSkip, frameStats } from './render'
+import { atlasStats } from './atlas'
+import { groundStats } from './ground'
 import { attachInput, clampCamera, selectArmy, snapPlace, commandMove, beginMuster, plantMuster } from './input'
 import * as sprites from './sprites'
 import { record as recordCmds, applyCmd, issue as issueCmd, stepOne, setLink, resetNet,
@@ -25,8 +27,52 @@ if ('serviceWorker' in navigator && location.hostname.endsWith('github.io')) {
   navigator.serviceWorker.register('sw.js').catch(() => { /* offline play is a bonus, not a must */ })
 }
 
+// ---- how sharp to draw ----
+// The canvas is backed at the screen's own pixel ratio when the device can
+// hold its frame rate there, and at a step less when it can't: a slightly
+// softer picture at sixty frames a second beats a pin-sharp one at twenty-five.
+// The governor below watches the gap between frames and moves one rung at a
+// time, slowly, and remembers a rung that proved too much so it doesn't keep
+// climbing back onto it.
+const RUNGS = [3, 2.5, 2, 1.5, 1.25, 1]
+const nativeScale = (): number => Math.min(window.devicePixelRatio || 1, RUNGS[0])
+let scaleCap = RUNGS[0]      // the rung we are on; the screen's own ratio caps it further
+let scalePinned = false      // a test (or a screenshot) has asked for a fixed scale
+let slowFrames = 0, fastFrames = 0, graceFrames = 60
+let frameGap = 16.7
+const tooMuchAt = new Map<number, number>() // rung -> when it last proved too slow
+const backingScale = (): number => Math.min(nativeScale(), scaleCap)
+
+function govern(gap: number, now: number): void {
+  if (scalePinned || !g.started || g.speed !== 1 || document.hidden) { slowFrames = fastFrames = 0; return }
+  if (graceFrames > 0) { graceFrames--; return } // let a resize, and its re-baking, settle
+  frameGap += (Math.min(gap, 100) - frameGap) * 0.1
+  const at = backingScale()
+  if (frameGap > 23) { slowFrames++; fastFrames = 0 } else if (frameGap < 18.5) { fastFrames++; slowFrames = 0 } else { slowFrames = 0 }
+  if (slowFrames > 90) {
+    // under ~45 frames a second for a second and a half: come down a rung
+    const lower = RUNGS.find(r => r < at)
+    slowFrames = 0
+    if (lower !== undefined && lower >= Math.min(1.25, nativeScale())) {
+      tooMuchAt.set(at, now)
+      scaleCap = lower
+      graceFrames = 45
+      resize()
+    }
+  } else if (fastFrames > 600 && at < nativeScale()) {
+    // ten good seconds: try the rung above, unless it failed within the last minute
+    const higher = [...RUNGS].reverse().find(r => r > at) ?? RUNGS[0]
+    fastFrames = 0
+    if (now - (tooMuchAt.get(Math.min(higher, nativeScale())) ?? -1e9) > 60000) {
+      scaleCap = higher
+      graceFrames = 45
+      resize()
+    }
+  }
+}
+
 function resize(): void {
-  const dpr = window.devicePixelRatio || 1
+  const dpr = backingScale()
   canvas.width = Math.round(canvas.clientWidth * dpr)
   canvas.height = Math.round(canvas.clientHeight * dpr)
   clampCamera(g, canvas)
@@ -53,9 +99,10 @@ let last = performance.now()
 
 function frame(now: number): void {
   // iOS reports rotated dimensions late — self-heal any stale canvas size
-  const dpr = window.devicePixelRatio || 1
+  const dpr = backingScale()
   if (canvas.width !== Math.round(canvas.clientWidth * dpr) ||
     canvas.height !== Math.round(canvas.clientHeight * dpr)) resize()
+  govern(now - last, now)
   const wall = Math.min(0.25, (now - last) / 1000)
   last = now
   // the "turn sideways" screen also pauses the meadow — no raids while rotated
@@ -114,6 +161,49 @@ requestAnimationFrame(frame)
   unlockAudio() { unlockAudio() },
   setMuted(on: boolean) { setMuted(on) },
   setVolume(v: number) { setVolume(v) },
+  /**
+   * Paint `frames` frames back to back and report the mean cost of one, in
+   * milliseconds. Reading a pixel back forces the browser to finish the frame
+   * rather than queue it, so the number is the whole paint and not just the
+   * time it took to describe it. `without` leaves the named phases out.
+   */
+  paintCost(frames = 30, without: string[] = []) {
+    renderSkip.clear()
+    for (const k of without) renderSkip.add(k)
+    const ctx = canvas.getContext('2d')!
+    const t0 = performance.now()
+    for (let i = 0; i < frames; i++) {
+      render(g, canvas, (t0 + i * 16.7) / 1000)
+      ctx.getImageData(0, 0, 1, 1)
+    }
+    const ms = (performance.now() - t0) / frames
+    renderSkip.clear()
+    return ms
+  },
+  /** What the renderer did last frame, and how full its caches are. */
+  renderStats() { return { ...frameStats, atlas: atlasStats(), ground: groundStats(), scale: backingScale(), gap: frameGap } },
+  /**
+   * Hold the canvas at a fixed number of backing pixels per CSS pixel, or pass
+   * 0 to hand it back to the frame-rate governor. For screenshots, and for
+   * tests that must not have the resolution move under them.
+   */
+  pinScale(n: number) {
+    scalePinned = n > 0
+    scaleCap = n > 0 ? n : RUNGS[0]
+    resize()
+  },
+  /** Mean cost of one HUD sync, in milliseconds — it runs every frame too. */
+  uiCost(n = 60) {
+    const t0 = performance.now()
+    for (let i = 0; i < n; i++) { syncUI(g); void document.body.offsetHeight }
+    return (performance.now() - t0) / n
+  },
+  /** Mean cost of one simulation tick, in milliseconds, over `ticks` ticks. */
+  tickCost(ticks = 60) {
+    const t0 = performance.now()
+    for (let i = 0; i < ticks; i++) update(g, STEP)
+    return (performance.now() - t0) / ticks
+  },
   // the sprite kit itself, so a contact sheet can draw every unit side by side
   sprites,
   // ---- determinism, which multiplayer stands or falls on ----

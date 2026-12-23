@@ -33,6 +33,62 @@ export function puff(g: Game, x: number, y: number, color: string, n = 4, kind: 
   }
 }
 
+// ---- where the fixed things are ----
+// A walker steers round trees, crags and buildings, and is pushed out of
+// anything solid it ends up inside. Both used to ask every entity on the map,
+// for every unit, every tick — which on a big map is most of the tick, spent
+// measuring the distance from a swordsman to a tree a thousand paces away.
+//
+// So everything that never moves is filed in a coarse grid, and a unit only
+// looks in the squares around it. The grid is rebuilt when something is added
+// or removed; the answers are identical to the full scan, down to the order
+// things are considered in, because lockstep depends on that.
+const CELL = 64
+let gridFrom: Ent[] | null = null
+let gridLen = -1, gridNext = -1
+let gridCols = 0, gridRows = 0
+let gridCells: Ent[][] = []
+let gridMaxR = 0
+const gridGates: Ent[] = []   // every gate, built or not, in entity order
+const gridLoose: Ent[] = []   // solid things that do move, too few to file: crocodiles, relics
+const found: Ent[] = []       // scratch: what a query turned up
+
+function fixedThings(g: Game): void {
+  if (gridFrom === g.ents && gridLen === g.ents.length && gridNext === g.nextId) return
+  gridFrom = g.ents; gridLen = g.ents.length; gridNext = g.nextId
+  gridCols = Math.ceil(g.world.w / CELL) + 1
+  gridRows = Math.ceil(g.world.h / CELL) + 1
+  const n = gridCols * gridRows
+  if (gridCells.length !== n) gridCells = Array.from({ length: n }, () => [])
+  else for (const c of gridCells) c.length = 0
+  gridMaxR = 0
+  gridGates.length = 0
+  gridLoose.length = 0
+  for (const o of g.ents) {
+    if (isUnit(o) || o.kind === 'deer' || o.kind === 'sheep') continue // never in anyone's way
+    if (o.kind === 'croc' || o.kind === 'relic') { gridLoose.push(o); continue }
+    if (o.kind === 'gate') gridGates.push(o)
+    const cx = Math.max(0, Math.min(gridCols - 1, Math.floor(o.x / CELL)))
+    const cy = Math.max(0, Math.min(gridRows - 1, Math.floor(o.y / CELL)))
+    gridCells[cy * gridCols + cx].push(o)
+    if (o.r > gridMaxR) gridMaxR = o.r
+  }
+}
+
+/** Fill `found` with every fixed thing whose centre is within `reach` of (x, y) — and a few beyond. */
+function fixedNear(x: number, y: number, reach: number): void {
+  found.length = 0
+  const x0 = Math.max(0, Math.floor((x - reach) / CELL)), x1 = Math.min(gridCols - 1, Math.floor((x + reach) / CELL))
+  const y0 = Math.max(0, Math.floor((y - reach) / CELL)), y1 = Math.min(gridRows - 1, Math.floor((y + reach) / CELL))
+  for (let cy = y0; cy <= y1; cy++) {
+    for (let cx = x0; cx <= x1; cx++) {
+      const c = gridCells[cy * gridCols + cx]
+      for (let i = 0; i < c.length; i++) found.push(c[i])
+    }
+  }
+}
+const byId = (a: Ent, b: Ent): number => a.id - b.id
+
 function moveToward(g: Game, e: Ent, tx: number, ty: number, speed: number, dt: number): boolean {
   const dGoal = len(tx - e.x, ty - e.y)
   if (dGoal < 3) return true
@@ -75,14 +131,19 @@ function moveToward(g: Game, e: Ent, tx: number, ty: number, speed: number, dt: 
   const probe = Math.min(d, e.r + 18)
   const px = e.x + dirX * probe, py = e.y + dirY * probe
   // heading through our own gateway? then the fence beside it is a door frame
+  fixedThings(g)
   let nearOwnGate = false
-  for (const o of g.ents) {
-    if (o.kind !== 'gate' || !o.complete || o.team !== e.team) continue
+  for (const o of gridGates) {
+    if (!o.complete || o.team !== e.team) continue
     if (dist(o.x, o.y, e.x, e.y) < o.r + 40) { nearOwnGate = true; break }
   }
+  // The first thing in the way, in entity order — which among the handful of
+  // candidates near the probe is simply the one with the lowest id.
   let block: Ent | null = null
-  for (const o of g.ents) {
-    if (o === e) continue
+  fixedNear(px, py, e.r + gridMaxR * 0.85)
+  for (let i = 0; i < found.length; i++) {
+    const o = found[i]
+    if (block && o.id > block.id) continue
     // living trees and bare rock are terrain; stumps and everything else stay open
     const terrain = (o.kind === 'tree' && (o.amount ?? 0) > 0) || o.kind === 'crag'
     if (!terrain && !isBuilding(o)) continue
@@ -92,7 +153,7 @@ function moveToward(g: Game, e: Ent, tx: number, ty: number, speed: number, dt: 
     if ((o.kind === 'wall' || o.kind === 'gate') && !o.complete && (o.progress ?? 0) <= 0) continue // just pegs in the grass
     const clearance = e.r + o.r * 0.85
     if (dist(tx, ty, o.x, o.y) < e.r + o.r + 24) continue // that's where we're headed — walk right up
-    if (dist(px, py, o.x, o.y) < clearance) { block = o; break }
+    if (dist(px, py, o.x, o.y) < clearance) block = o
   }
   if (block) {
     const ox = e.x - block.x, oy = e.y - block.y
@@ -981,9 +1042,19 @@ function inOwnDoorway(gates: Ent[], e: Ent): boolean {
   return false
 }
 
+const sepUnits: Ent[] = []
+const sepGates: Ent[] = []
+// how far a single unit can be shoved about in one pass and still be sure of
+// having considered everything it could have been shoved into
+const SHOVE = 96
+
 function separation(g: Game): void {
-  const units = g.ents.filter(e => isUnit(e) && !e.hidden)
-  const gates = g.ents.filter(e => e.kind === 'gate' && e.complete)
+  fixedThings(g)
+  const units = sepUnits, gates = sepGates
+  units.length = 0
+  gates.length = 0
+  for (const e of g.ents) if (isUnit(e) && !e.hidden) units.push(e)
+  for (const e of gridGates) if (e.complete) gates.push(e)
   for (let i = 0; i < units.length; i++) {
     const a = units[i]
     for (let j = i + 1; j < units.length; j++) {
@@ -1005,9 +1076,15 @@ function separation(g: Game): void {
     }
     // push out of buildings, big resources, and living trees (stumps are open ground)
     const doorway = inOwnDoorway(gates, a)
-    for (const o of g.ents) {
-      if (o === a || isUnit(o)) continue
-      if (o.kind === 'deer' || o.kind === 'sheep') continue // soft little things — they step around us
+    // everything solid within shoving distance, considered in entity order:
+    // being pushed out of one thing can push a unit into the next, so the
+    // order is part of the answer
+    fixedNear(a.x, a.y, a.r + gridMaxR * 0.85 + SHOVE)
+    for (const o of gridLoose) found.push(o)
+    if (found.length > 1) found.sort(byId)
+    for (let k = 0; k < found.length; k++) {
+      const o = found[k]
+      // (deer and sheep never get this far: soft little things, they step around us)
       if (o.kind === 'farm') continue // a field is walked over, furrows and all
       if (o.kind === 'croc' && o.hp <= 0) continue // a bundle doesn't block the bank
       // a relic in a monk's arms (or on a shrine) rides along — only a free
@@ -1058,11 +1135,18 @@ function separation(g: Game): void {
   }
 }
 
+const tickEnts: Ent[] = []
+
 export function update(g: Game, dt: number): void {
   if (g.over) { g.overT += dt; return }
   g.t += dt
 
-  for (const e of [...g.ents]) {
+  // a snapshot of who was here when the tick began: things spawned during it
+  // wait their turn, things removed during it are skipped
+  tickEnts.length = 0
+  for (const e of g.ents) tickEnts.push(e)
+  for (let i = 0; i < tickEnts.length; i++) {
+    const e = tickEnts[i]
     if (!g.byId.has(e.id)) continue // removed earlier this tick
     if (isUnit(e)) {
       if (e.hidden) continue // safe inside the Town Hall

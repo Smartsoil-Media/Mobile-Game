@@ -767,6 +767,7 @@ function updateAffordability(g: Game): void {
 // ---- the minimap: the whole meadow at a glance, fog and all. Tap it to
 // send the camera there; red rings pulse where your things are under attack ----
 let miniFog: HTMLCanvasElement | null = null
+let miniImg: ImageData | null = null
 function drawMinimap(g: Game): void {
   const c = el<HTMLCanvasElement>('minimap')
   const ctx = c.getContext('2d')!
@@ -779,7 +780,10 @@ function drawMinimap(g: Game): void {
     miniFog.height = g.fog[g.me].h
   }
   const fctx = miniFog.getContext('2d')!
-  const img = fctx.createImageData(g.fog[g.me].w, g.fog[g.me].h)
+  if (!miniImg || miniImg.width !== miniFog.width || miniImg.height !== miniFog.height) {
+    miniImg = fctx.createImageData(miniFog.width, miniFog.height)
+  }
+  const img = miniImg
   const d = img.data
   for (let i = 0; i < g.fog[g.me].w * g.fog[g.me].h; i++) {
     const o = i * 4
@@ -1244,6 +1248,14 @@ function syncBannerStrip(g: Game): void {
   all.setAttribute('aria-label', `Muster all of ${BANNERS[g.activeBanner].name}`)
 }
 
+const shown = new Map<string, string>()
+function put(id: string, text: string): void {
+  if (shown.get(id) === text) return
+  shown.set(id, text)
+  el(id).textContent = text
+}
+let uiFrame = 0
+
 export function syncUI(g: Game): void {
   // The HUD belongs to a game in progress. Reading it off g.started here means
   // every way in — the menu, a replay, the test hook — gets it right.
@@ -1252,11 +1264,14 @@ export function syncUI(g: Game): void {
   iconCiv = g.civs[g.me] ?? 'english'
   iconTeam = g.me
   const p = pop(g, g.me)
-  el('wood-n').textContent = String(Math.floor(g.res[g.me].wood))
-  el('food-n').textContent = String(Math.floor(g.res[g.me].food))
-  el('gold-n').textContent = String(Math.floor(g.res[g.me].gold))
-  el('stone-n').textContent = String(Math.floor(g.res[g.me].stone))
-  el('pop-n').textContent = `${p.used}/${p.cap}`
+  // Only touch the page when a number has actually changed. Writing the same
+  // text back still replaces the node, and the browser then re-lays-out the
+  // whole top bar sixty times a second to arrive at what was already there.
+  put('wood-n', String(Math.floor(g.res[g.me].wood)))
+  put('food-n', String(Math.floor(g.res[g.me].food)))
+  put('gold-n', String(Math.floor(g.res[g.me].gold)))
+  put('stone-n', String(Math.floor(g.res[g.me].stone)))
+  put('pop-n', `${p.used}/${p.cap}`)
   // little crew counts under each number: who's working what, who's loafing
   const crew: Record<ResKind, number> = { wood: 0, food: 0, gold: 0, stone: 0 }
   let idleVills = 0
@@ -1277,7 +1292,8 @@ export function syncUI(g: Game): void {
   syncArmyPanel(g)
   syncProdPanel(g)
   syncInfoTools(g)
-  drawMinimap(g)
+  // the little map is a whole second canvas; fifteen times a second is plenty
+  if ((uiFrame++ & 3) === 0 || g.uiDirty) drawMinimap(g)
   updateAffordability(g)
 
   // wall placement: the ✓ shows a live post count and total price as you drag

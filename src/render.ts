@@ -1,17 +1,36 @@
 // Camera + world rendering.
-import { Game, Ent, CivId, BUILDINGS, BANNERS, PLACE_SNAP, TILE, TILT, dist, isUnit, isBuilding, len,} from './data'
+//
+// A frame is put together in layers, cheapest first:
+//   ground     baked tiles (ground.ts) — the meadow, the stream bed, the shade
+//   on it      building plots, fields, the shadows of things that move
+//   standing   everything upright, back to front, mostly straight out of the
+//              sprite atlas (atlas.ts / baked.ts)
+//   over it    arrows, dust, fog, and the marks the player's own hand leaves
+// Only what the camera can see is touched at all.
+import { Game, Ent, CivId, BUILDINGS, BANNERS, PLACE_SNAP, TILE, TILT, dist, isUnit, isBuilding, len } from './data'
 import { isVisibleToPlayer, canPlaceAt, placementCells, wallLinePoints, fogIndex } from './world'
 import { inWater } from './nav'
 import {
   drawTree, drawMine, drawBush, drawQuarry, drawDeer, drawSheep, drawCrag, drawCroc, drawTC, drawHouse, drawBarracks,
   drawLumberCamp, drawMiningCamp, drawMill, drawStable, drawFarm, drawWatchtower, drawArcheryRange, drawSite,
-  drawWall, drawGate, groundDecal, setDecals, baseSkirt,
+  drawWall, drawGate, setDecals, baseSkirt,
   drawAbbeyMill, drawKingsBarracks, drawGuildhall, drawWhiteKeep,
   drawChamberOfCommerce, drawCavalrySchool, drawRoyalVineyard, drawRedPalace,
   drawVillager, drawSwordsman, drawSpearman, drawArcher, drawScout, drawKnight,
   drawRelic, drawChurch, drawMinistry, drawMonk,
   drawSiegeWorkshop, drawMangonel, drawTrebuchet, drawMuster,
 } from './sprites'
+import { Sprite, atlasFrame, atlasGeneration, atlasRes, atlasClear, stamp } from './atlas'
+import { bakedSprite, stampBaked, shadeSprite, reach, hallSprite, hallFrame } from './baked'
+import { drawGround, streamTangent, View, Lens } from './ground'
+
+// Profiling: phases named in `skip` are left out of the frame, so a harness can
+// time a frame with and without one and read its cost off the difference.
+// Empty in normal play, where the checks cost nothing worth measuring.
+export const skip = new Set<string>()
+
+/** What the last frame actually drew — for the debug readout and the playtest. */
+export const frameStats = { drawn: 0, baked: 0, live: 0, culled: 0 }
 
 // Which kit a soldier wears. The civs are settled at Begin, after the world is
 // dealt, so this is read at draw time rather than stamped onto the unit.
@@ -19,194 +38,172 @@ function civOf(g: Game, e: Ent): CivId {
   return g.civs[e.team] ?? 'english'
 }
 
-let groundPattern: CanvasPattern | null = null
+// ---- fog of war ----
+// A tiny image, one pixel per fog cell, stretched over the world so the
+// browser's own filtering gives it soft cloudy edges. Each cell eases toward
+// where it should be rather than snapping, so ground comes out of the dark as
+// a scout rides in instead of being switched on a square at a time.
+const DARK = 0.97   // never seen
+const DIM = 0.44    // seen once, not watched now
 let fogCanvas: HTMLCanvasElement | null = null
-
-// Fog overlay drawn from a tiny grid canvas, scaled up so the bilinear
-// filtering gives soft cloudy edges. Cosy deep-forest dark, not pure black.
 let fogImg: ImageData | null = null
+let fogShown: Float32Array | null = null  // what is on screen now
+let fogWant: Float32Array | null = null   // where it is easing to
+let fogRaw: Float32Array | null = null
+let fogOf: unknown = null
 let fogSeenT = -1
+let fogSettled = false
+let fogClock = -1
 
-function drawFog(ctx: CanvasRenderingContext2D, g: Game): void {
-  const { w, h, explored, visible } = g.fog[g.me]
-  if (!fogCanvas || fogCanvas.width !== w || fogCanvas.height !== h) {
+function drawFog(ctx: CanvasRenderingContext2D, g: Game, time: number, view: View, lens: Lens): void {
+  const fog = g.fog[g.me]
+  const { w, h, explored, visible } = fog
+  // one cell of border all round, solid dark, so the world's edge is fog too
+  const W = w + 2, H = h + 2
+  let fresh = false
+  if (!fogCanvas || fogCanvas.width !== W || fogCanvas.height !== H) {
     fogCanvas = document.createElement('canvas')
-    fogCanvas.width = w
-    fogCanvas.height = h
+    fogCanvas.width = W
+    fogCanvas.height = H
     fogImg = null
-    fogSeenT = -1
   }
   const fctx = fogCanvas.getContext('2d')!
-  // Vision is recomputed four times a second, but this ran every frame —
-  // allocating a fresh ImageData and walking every cell sixty times a second to
-  // produce the same picture fifteen times over. g.visionT counts down and is
-  // reset on each recompute, so it going UP is the tell that the fog actually
-  // moved and the bitmap is worth rebuilding.
-  if (!fogImg || g.visionT > fogSeenT) {
-    if (!fogImg) fogImg = fctx.createImageData(w, h)
+  if (!fogImg || !fogShown || !fogWant || !fogRaw || fogOf !== fog) {
+    fogImg = fctx.createImageData(W, H)
+    fogShown = new Float32Array(w * h)
+    fogWant = new Float32Array(w * h)
+    fogRaw = new Float32Array(w * h)
+    fogOf = fog
+    fresh = true
     const d = fogImg.data
-    for (let i = 0; i < w * h; i++) {
-      const o = i * 4
-      d[o] = 74; d[o + 1] = 86; d[o + 2] = 82
-      d[o + 3] = explored[i] ? (visible[i] ? 0 : 112) : 244
+    for (let i = 0; i < W * H; i++) { const o = i * 4; d[o] = 30; d[o + 1] = 42; d[o + 2] = 26; d[o + 3] = 255 }
+  }
+  const dt = fogClock < 0 ? 0 : Math.max(0, Math.min(0.1, time - fogClock))
+  fogClock = time
+  // g.visionT counts down and is reset on each recompute, so it going UP is the
+  // tell that sight has moved and the cells have somewhere new to ease toward
+  if (g.visionT > fogSeenT || fresh) {
+    fogSettled = false
+    for (let i = 0; i < w * h; i++) fogRaw[i] = explored[i] ? (visible[i] ? 0 : DIM) : DARK
+    // Sight is worked out in squares, and squares stretched up to the screen
+    // show their corners. Feathering each cell into its neighbours before the
+    // stretch is what turns a staircase into a bank of cloud.
+    for (let y = 0; y < h; y++) {
+      const ya = y > 0 ? y - 1 : y, yb = y < h - 1 ? y + 1 : y
+      for (let x = 0; x < w; x++) {
+        const xa = x > 0 ? x - 1 : x, xb = x < w - 1 ? x + 1 : x
+        fogWant[y * w + x] = y === 0 || y === h - 1 || x === 0 || x === w - 1 ? 1 // the rim stays dark
+          : (fogRaw[ya * w + xa] + fogRaw[ya * w + xb] + fogRaw[yb * w + xa] + fogRaw[yb * w + xb] +
+            2 * (fogRaw[ya * w + x] + fogRaw[yb * w + x] + fogRaw[y * w + xa] + fogRaw[y * w + xb]) +
+            4 * fogRaw[y * w + x]) / 16
+      }
     }
-    fctx.putImageData(fogImg, 0, 0)
   }
   fogSeenT = g.visionT
+  if (!fogSettled) {
+    const d = fogImg.data
+    const k = fresh ? 1 : Math.min(1, dt * 7)
+    let moving = false
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x
+        const want = fogWant[i]
+        let a = fogShown[i]
+        if (a !== want) {
+          a += (want - a) * k
+          if (Math.abs(want - a) < 0.004) a = want; else moving = true
+          fogShown[i] = a
+        }
+        const o = ((y + 1) * W + x + 1) * 4
+        // mottled, so the dark has weather in it rather than being a flat slab,
+        // and sinking toward the colour of the world's edge as it deepens
+        const n = ((i * 2654435761) >>> 24) / 255
+        const deep = Math.max(0, (a - DIM) / (1 - DIM))
+        d[o] = 46 + n * 8 - deep * 16
+        d[o + 1] = 58 + n * 8 - deep * 14
+        d[o + 2] = 56 + n * 6 - deep * 26
+        d[o + 3] = Math.round(Math.min(1, a) * 255)
+      }
+    }
+    fctx.putImageData(fogImg, 0, 0)
+    fogSettled = !moving
+  }
+  // Stretching the fog over the screen is one of the dearest things in the
+  // frame, and over a lit village most of what it paints is nothing at all. The
+  // stretch blends each spot from the four cells around it, so wherever all
+  // four are clear the result is clear and can be skipped: the fog is laid in
+  // strips, row by row, only where there is some.
+  const d = fogImg.data
+  const C = 32
+  const i0 = Math.max(0, Math.floor(view.x0 / C + 0.5)), i1 = Math.min(W - 2, Math.floor(view.x1 / C + 0.5))
+  const j0 = Math.max(0, Math.floor(view.y0 / C + 0.5)), j1 = Math.min(H - 2, Math.floor(view.y1 / C + 0.5))
   ctx.imageSmoothingEnabled = true
-  ctx.drawImage(fogCanvas, 0, 0, w, h, 0, 0, w * 32, h * 32)
-}
-
-function makeGroundPattern(ctx: CanvasRenderingContext2D): CanvasPattern {
-  const c = document.createElement('canvas')
-  c.width = c.height = 384
-  const g = c.getContext('2d')!
-  // A real meadow is not one green. It's a mid, slightly grey green broken up
-  // by drier and lusher drifts — saturation is what made the old ground read
-  // as illustration rather than land, so this palette stays deliberately muted.
-  g.fillStyle = '#7C8E55'
-  g.fillRect(0, 0, 384, 384)
-  const rnd = (() => { let s = 7; return () => { s = (s * 16807) % 2147483647; return s / 2147483647 } })()
-  // broad drifts of lusher and drier grass
-  for (let i = 0; i < 26; i++) {
-    const dry = i % 3 === 0
-    g.fillStyle = dry ? 'rgba(154, 145, 96, 0.34)'
-      : i % 2 ? 'rgba(139, 156, 96, 0.42)' : 'rgba(106, 126, 72, 0.38)'
-    g.beginPath()
-    g.ellipse(rnd() * 384, rnd() * 384, 26 + rnd() * 54, 18 + rnd() * 34, rnd() * 3, 0, Math.PI * 2)
-    g.fill()
-  }
-  // fine blade texture, lit from the upper left so the ground has a grain
-  for (let i = 0; i < 300; i++) {
-    const x = rnd() * 384, y = rnd() * 384
-    const lit = rnd() > 0.62
-    g.strokeStyle = lit ? 'rgba(168, 184, 118, 0.42)' : 'rgba(84, 100, 56, 0.40)'
-    g.lineWidth = rnd() > 0.7 ? 1.2 : 0.8
-    const h = 2.5 + rnd() * 3.5
-    g.beginPath()
-    g.moveTo(x, y)
-    g.quadraticCurveTo(x + 0.8, y - h * 0.6, x + 1.8 + rnd(), y - h)
-    g.stroke()
-  }
-  // scattered dry stalks and seed heads catching the light
-  for (let i = 0; i < 34; i++) {
-    const x = rnd() * 384, y = rnd() * 384
-    g.strokeStyle = 'rgba(186, 172, 112, 0.5)'
-    g.lineWidth = 0.9
-    g.beginPath(); g.moveTo(x, y); g.lineTo(x + 1.2, y - 5.5); g.stroke()
-    g.fillStyle = 'rgba(198, 184, 124, 0.55)'
-    g.beginPath(); g.ellipse(x + 1.3, y - 6.2, 0.9, 1.6, 0.2, 0, Math.PI * 2); g.fill()
-  }
-  // the odd wildflower — sparse enough to read as chance, not decoration
-  for (let i = 0; i < 7; i++) {
-    const x = rnd() * 384, y = rnd() * 384
-    g.fillStyle = i % 3 === 0 ? 'rgba(214, 206, 186, 0.75)' : 'rgba(198, 176, 96, 0.6)'
-    g.beginPath(); g.arc(x, y, 1.3, 0, Math.PI * 2); g.fill()
-  }
-  return ctx.createPattern(c, 'repeat')!
-}
-
-interface View { x0: number; y0: number; x1: number; y1: number }
-
-// ---- terrain character: broad, soft ground zones so the land reads as
-// PLACES — lush hollows, dry golden grass, mossy shade, scree aprons, and
-// gentle rises — instead of one repeating meadow tile ----
-interface Zone { x: number; y: number; r: number; kind: 'lush' | 'dry' | 'moss' | 'scree' | 'rise'; seed: number }
-let zones: Zone[] | null = null
-let zoneKey = ''
-function makeZones(g: Game): Zone[] {
-  const rnd = (() => {
-    let s = 91 + ((g.mapSeed >>> 0) % 1000000)
-    return () => { s = (s * 16807) % 2147483647; return s / 2147483647 }
-  })()
-  const out: Zone[] = []
-  const count = Math.round(26 * (g.world.w * g.world.h) / (1920 * 1280))
-  const kinds: Zone['kind'][] = ['lush', 'lush', 'dry', 'dry', 'moss', 'scree', 'rise', 'rise']
-  for (let i = 0; i < count; i++) {
-    out.push({
-      x: 120 + rnd() * (g.world.w - 240),
-      y: 120 + rnd() * (g.world.h - 240),
-      r: 90 + rnd() * 130,
-      kind: kinds[Math.floor(rnd() * kinds.length)],
-      seed: Math.floor(rnd() * 1000),
-    })
-  }
-  return out
-}
-
-function drawZones(ctx: CanvasRenderingContext2D, g: Game, view: View): void {
-  const key = `${g.mapSeed}:${g.world.w}x${g.world.h}`
-  if (!zones || zoneKey !== key) { zones = makeZones(g); zoneKey = key }
-  for (const z of zones) {
-    if (z.x + z.r * 1.6 < view.x0 || z.x - z.r * 1.6 > view.x1 ||
-      z.y + z.r * 1.2 < view.y0 || z.y - z.r * 1.2 > view.y1) continue
-    const blob = (ox: number, oy: number, rx: number, ry: number, fill: string) => {
-      ctx.fillStyle = fill
+  for (let j = j0; j <= j1; j++) {
+    const Y0 = Math.round(lens.d * (j - 0.5) * C + lens.f), Y1 = Math.round(lens.d * (j + 0.5) * C + lens.f)
+    let run = -1
+    for (let i = i0; i <= i1 + 1; i++) {
+      const o = (j * W + i) * 4 + 3
+      const some = i <= i1 && (d[o] | d[o + 4] | d[o + W * 4] | d[o + W * 4 + 4]) !== 0
+      if (some) { if (run < 0) run = i; continue }
+      if (run < 0) continue
+      // cells run..i-1 have fog in them: draw that strip, with a cell to spare
+      // all round so the blend at its edges is the true one, and clip the spare off
+      const X0 = Math.round(lens.a * (run - 0.5) * C + lens.e), X1 = Math.round(lens.a * (i - 0.5) * C + lens.e)
+      ctx.save()
+      ctx.setTransform(1, 0, 0, 1, 0, 0)
       ctx.beginPath()
-      ctx.ellipse(z.x + ox, z.y + oy, rx, ry, (z.seed + ox) * 0.1, 0, Math.PI * 2)
-      ctx.fill()
-    }
-    const o = (k: number) => ((z.seed >> k) % 5 - 2) * z.r * 0.14
-    if (z.kind === 'lush') {
-      blob(o(0), o(1), z.r, z.r * 0.66, 'rgba(126, 152, 82, 0.10)')
-      blob(o(2) + z.r * 0.3, o(3), z.r * 0.7, z.r * 0.5, 'rgba(126, 152, 82, 0.08)')
-      blob(o(4) - z.r * 0.3, o(5) + z.r * 0.2, z.r * 0.55, z.r * 0.4, 'rgba(140, 164, 96, 0.08)')
-    } else if (z.kind === 'dry') {
-      blob(o(0), o(1), z.r, z.r * 0.62, 'rgba(176, 164, 106, 0.12)')
-      blob(o(2) - z.r * 0.25, o(3) + z.r * 0.15, z.r * 0.6, z.r * 0.42, 'rgba(184, 170, 112, 0.09)')
-      // a few straw tufts
-      ctx.strokeStyle = 'rgba(162, 148, 92, 0.34)'
-      ctx.lineWidth = 1.5
-      ctx.beginPath()
-      for (let i = 0; i < 5; i++) {
-        const a = z.seed + i * 2.3
-        const tx = z.x + Math.cos(a) * z.r * 0.5, ty = z.y + Math.sin(a) * z.r * 0.35
-        ctx.moveTo(tx, ty); ctx.quadraticCurveTo(tx + 2, ty - 6, tx + 4, ty - 9)
-        ctx.moveTo(tx + 4, ty); ctx.quadraticCurveTo(tx + 5, ty - 5, tx + 8, ty - 7)
-      }
-      ctx.stroke()
-    } else if (z.kind === 'moss') {
-      blob(o(0), o(1), z.r * 0.9, z.r * 0.6, 'rgba(84, 116, 76, 0.09)')
-      blob(o(2) + z.r * 0.2, o(3) + z.r * 0.1, z.r * 0.55, z.r * 0.4, 'rgba(74, 104, 70, 0.07)')
-    } else if (z.kind === 'scree') {
-      blob(o(0), o(1), z.r * 0.8, z.r * 0.5, 'rgba(158, 152, 136, 0.11)')
-      for (let i = 0; i < 6; i++) {
-        const a = z.seed * 0.7 + i * 1.9
-        ctx.fillStyle = i % 2 ? 'rgba(150, 144, 126, 0.55)' : 'rgba(190, 184, 166, 0.6)'
-        ctx.beginPath()
-        ctx.ellipse(z.x + Math.cos(a) * z.r * 0.45, z.y + Math.sin(a) * z.r * 0.3,
-          3.6 - (i % 3), 2.4 - (i % 3) * 0.5, a, 0, Math.PI * 2)
-        ctx.fill()
-      }
-    } else { // rise: a gentle hill swell — soft light on its brow, soft shade below
-      blob(0, z.r * 0.12, z.r, z.r * 0.62, 'rgba(66, 84, 44, 0.10)')
-      blob(-z.r * 0.08, -z.r * 0.1, z.r * 0.88, z.r * 0.52, 'rgba(255, 252, 235, 0.13)')
-      blob(-z.r * 0.16, -z.r * 0.22, z.r * 0.5, z.r * 0.3, 'rgba(255, 252, 235, 0.12)')
+      ctx.rect(X0, Y0, X1 - X0, Y1 - Y0)
+      ctx.clip()
+      ctx.setTransform(lens.a, 0, 0, lens.d, lens.e, lens.f)
+      ctx.drawImage(fogCanvas, run, j, i - run + 1, 2, (run - 1) * C, (j - 1) * C, (i - run + 1) * C, 2 * C)
+      ctx.restore()
+      run = -1
     }
   }
 }
 
-// ---- streams: winding water with sandy fords, drifting glints, bank reeds ----
-function drawStreams(ctx: CanvasRenderingContext2D, g: Game, time: number): void {
+// ---- the stream's moving parts: glints on the current, reeds in the wind ----
+// (its bed is part of the ground and is baked with it)
+function drawStreams(ctx: CanvasRenderingContext2D, g: Game, time: number, view: View): void {
   if (!g.streams.length) return
   ctx.lineJoin = 'round'
   ctx.lineCap = 'round'
   for (const s of g.streams) {
-    const path = () => {
-      ctx.beginPath()
-      ctx.moveTo(s.pts[0].x, s.pts[0].y)
-      for (let i = 1; i < s.pts.length; i++) ctx.lineTo(s.pts[i].x, s.pts[i].y)
+    // only the reach of the stream that is on screen
+    let i0 = 0, i1 = s.pts.length - 1
+    while (i0 < i1 && s.pts[i0 + 1].y < view.y0 - 40) i0++
+    while (i1 > i0 && s.pts[i1 - 1].y > view.y1 + 40) i1--
+    if (i1 <= i0) continue
+    let seen = false
+    for (let i = i0; i <= i1; i++) {
+      if (s.pts[i].x > view.x0 - s.w - 40 && s.pts[i].x < view.x1 + s.w + 40) { seen = true; break }
     }
-    path(); ctx.strokeStyle = '#C9BC94'; ctx.lineWidth = s.w + 16; ctx.stroke() // muddy banks
-    path(); ctx.strokeStyle = '#6D9DC5'; ctx.lineWidth = s.w; ctx.stroke()
-    path(); ctx.strokeStyle = '#7FB2D6'; ctx.lineWidth = Math.max(8, s.w - 14); ctx.stroke()
-    // glints drifting downstream
-    path(); ctx.strokeStyle = 'rgba(232, 244, 252, 0.7)'; ctx.lineWidth = 2.4
-    ctx.setLineDash([14, 96]); ctx.lineDashOffset = -time * 26; ctx.stroke()
-    ctx.lineWidth = 1.8
-    ctx.setLineDash([9, 138]); ctx.lineDashOffset = -time * 18 + 60; ctx.stroke()
+    if (!seen) continue
+    const path = (off: number): void => {
+      ctx.beginPath()
+      ctx.moveTo(s.pts[i0].x + off, s.pts[i0].y)
+      for (let i = i0 + 1; i <= i1; i++) ctx.lineTo(s.pts[i].x + off, s.pts[i].y)
+    }
+    // the dash pattern is measured from the head of the path, so its phase is
+    // corrected for however much of the stream was skipped above the screen
+    let skipped = 0
+    for (let i = 1; i <= i0; i++) skipped += len(s.pts[i].x - s.pts[i - 1].x, s.pts[i].y - s.pts[i - 1].y)
+    // glints riding the current: short bright dashes, each lane at its own
+    // pace, so they read as light on moving water and not as marks on a road
+    const lanes: [number, number, number, number, number, number][] = [
+      // offset across, dash, gap, speed, phase, alpha
+      [-0.26, 5, 83, 22, 0, 0.55], [-0.06, 7, 131, 31, 40, 0.5], [0.12, 4, 97, 26, 75, 0.45], [0.29, 6, 151, 19, 20, 0.5],
+    ]
+    ctx.lineWidth = 1.7
+    for (const [off, dash, gap, speed, phase, alpha] of lanes) {
+      ctx.strokeStyle = `rgba(240, 249, 253, ${alpha})`
+      path(s.w * off)
+      ctx.setLineDash([dash, gap]); ctx.lineDashOffset = skipped - time * speed + phase; ctx.stroke()
+    }
     ctx.setLineDash([])
   }
+  const inView = (x: number, y: number, m: number): boolean =>
+    x > view.x0 - m && x < view.x1 + m && y > view.y0 - m && y < view.y1 + m
   // one clump of reeds with cattail heads (shared by banks and ford framing)
   const reedClump = (bx: number, by: number, seed: number, sc = 1) => {
     const sway = Math.sin(time * 1.1 + seed) * 1.6 * sc
@@ -221,75 +218,25 @@ function drawStreams(ctx: CanvasRenderingContext2D, g: Game, time: number): void
     ctx.beginPath(); ctx.ellipse(bx - 3 * sc + sway, by - 15 * sc, 1.6 * sc, 3.4 * sc, 0.15, 0, Math.PI * 2); ctx.fill()
     ctx.beginPath(); ctx.ellipse(bx + 5 * sc + sway, by - 17 * sc, 1.4 * sc, 3 * sc, -0.1, 0, Math.PI * 2); ctx.fill()
   }
-  // the stream's direction where it passes a point (for framing the fords)
-  const tangentAt = (x: number, y: number): { tx: number; ty: number } => {
-    let best = Infinity, tx = 0, ty = 1
-    for (const s of g.streams) {
-      for (let i = 0; i + 1 < s.pts.length; i++) {
-        const p = s.pts[i], q = s.pts[i + 1]
-        const d = len(x - (p.x + q.x) / 2, y - (p.y + q.y) / 2)
-        if (d < best) {
-          best = d
-          const dl = len(q.x - p.x, q.y - p.y) || 1
-          tx = (q.x - p.x) / dl; ty = (q.y - p.y) / dl
-        }
-      }
-    }
-    return { tx, ty }
-  }
-  // fords: the stream itself turns shallow — the sandy bed glows up through
-  // clear pale water (no land bridge), and stepping stones march across
   for (const f of g.fords) {
-    const { tx: ftx, ty: fty } = tangentAt(f.x, f.y)
+    if (!inView(f.x, f.y, f.r * 2 + 40)) continue
+    const { tx, ty } = streamTangent(g, f.x, f.y)
     const sw = g.streams[0]?.w ?? 46
-    const seg = (len: number) => {
-      ctx.beginPath()
-      ctx.moveTo(f.x - ftx * len, f.y - fty * len)
-      ctx.lineTo(f.x + ftx * len, f.y + fty * len)
-    }
-    ctx.lineCap = 'round'
-    // layered bed strokes feather the shallows into the deep water at each end
-    ctx.strokeStyle = 'rgba(219, 205, 162, 0.35)'
-    ctx.lineWidth = sw - 2
-    seg(f.r * 1.2); ctx.stroke()
-    ctx.strokeStyle = 'rgba(219, 205, 162, 0.55)'
-    seg(f.r * 0.95); ctx.stroke()
-    ctx.strokeStyle = 'rgba(224, 211, 168, 0.65)'
-    ctx.lineWidth = sw - 6
-    seg(f.r * 0.72); ctx.stroke()
-    // and a wash of pale water so the crossing still reads wet
-    ctx.strokeStyle = 'rgba(168, 208, 228, 0.4)'
-    ctx.lineWidth = sw - 4
-    seg(f.r * 1.05); ctx.stroke()
-    // stepping stones in a line across the current
-    const nx = -fty, ny = ftx
-    for (let i = -2; i <= 2; i++) {
-      const jig = Math.sin(f.x * 0.11 + i * 3.7)
-      const sx = f.x + nx * i * sw * 0.18 + ftx * jig * 5
-      const sy = f.y + ny * i * sw * 0.18 + fty * jig * 5
-      ctx.fillStyle = (i + 2) % 2 ? '#B8B2A0' : '#CFC9B8'
-      ctx.beginPath()
-      ctx.ellipse(sx, sy, 5.4, 3.8, jig * 0.5, 0, Math.PI * 2)
-      ctx.fill()
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.35)' // a wet glint on each stone
-      ctx.beginPath()
-      ctx.ellipse(sx - 1.2, sy - 1.2, 2, 1.1, jig * 0.5, 0, Math.PI * 2)
-      ctx.fill()
-    }
+    const nx = -ty, ny = tx
     // ripple feathers where the current meets the shallows
     ctx.strokeStyle = 'rgba(240, 248, 252, 0.5)'
     ctx.lineWidth = 1.3
     for (const dir of [-1, 1]) {
-      const cx = f.x + ftx * dir * f.r * 0.8
-      const cy = f.y + fty * dir * f.r * 0.8
+      const breathe = Math.sin(time * 1.7 + dir + f.x) * 2
+      const cx = f.x + tx * dir * (f.r * 0.8 + breathe)
+      const cy = f.y + ty * dir * (f.r * 0.8 + breathe)
       ctx.beginPath()
       ctx.moveTo(cx - nx * sw * 0.24, cy - ny * sw * 0.24)
-      ctx.quadraticCurveTo(cx + ftx * dir * 5, cy + fty * dir * 5, cx + nx * sw * 0.24, cy + ny * sw * 0.24)
+      ctx.quadraticCurveTo(cx + tx * dir * 5, cy + ty * dir * 5, cx + nx * sw * 0.24, cy + ny * sw * 0.24)
       ctx.stroke()
     }
     // rich reed beds frame the crossing up- and downstream, where the
     // shallows meet deep water — the walking lane between stays open
-    const { tx, ty } = tangentAt(f.x, f.y)
     for (const dir of [-1, 1]) {
       for (let k = 0; k < 3; k++) {
         const along = f.r * (0.72 + k * 0.3)
@@ -323,6 +270,7 @@ function drawStreams(ctx: CanvasRenderingContext2D, g: Game, time: number): void
   for (const s of g.streams) {
     for (let i = 2; i + 1 < s.pts.length; i += 3) {
       const p = s.pts[i], q = s.pts[i + 1]
+      if (!inView(p.x, p.y, s.w + 50)) continue
       const dl = len(q.x - p.x, q.y - p.y) || 1
       const nx = -(q.y - p.y) / dl, ny = (q.x - p.x) / dl
       const side = i % 2 ? 1 : -1
@@ -330,67 +278,6 @@ function drawStreams(ctx: CanvasRenderingContext2D, g: Game, time: number): void
       const by = p.y + ny * side * (s.w / 2 + 10)
       if (g.fords.some(f => len(bx - f.x, by - f.y) < f.r + 30)) continue
       reedClump(bx, by, i)
-    }
-  }
-}
-
-// Little touches of life scattered over the meadow: pebble clusters, toadstool
-// rings, clover patches. Purely decorative, fixed per map, drawn under everything.
-interface Decor { x: number; y: number; kind: 'pebbles' | 'mushrooms' | 'clover'; seed: number }
-let decor: Decor[] | null = null
-let decorKey = ''
-function makeDecor(g: Game): Decor[] {
-  const rnd = (() => { let s = 4242; return () => { s = (s * 16807) % 2147483647; return s / 2147483647 } })()
-  const out: Decor[] = []
-  const kinds: Decor['kind'][] = ['pebbles', 'mushrooms', 'clover']
-  const count = Math.round(46 * (g.world.w * g.world.h) / (1920 * 1280)) // same density on any map
-  for (let i = 0; i < count; i++) {
-    out.push({
-      x: 70 + rnd() * (g.world.w - 140),
-      y: 70 + rnd() * (g.world.h - 140),
-      kind: kinds[Math.floor(rnd() * 3)],
-      seed: Math.floor(rnd() * 1000),
-    })
-  }
-  return out
-}
-
-function drawDecor(ctx: CanvasRenderingContext2D, g: Game, view: View): void {
-  const key = `${g.world.w}x${g.world.h}`
-  if (!decor || decorKey !== key) { decor = makeDecor(g); decorKey = key }
-  for (const d of decor) {
-    if (d.x < view.x0 - 30 || d.x > view.x1 + 30 || d.y < view.y0 - 30 || d.y > view.y1 + 30) continue
-    if (d.kind === 'pebbles') {
-      ctx.fillStyle = 'rgba(160, 152, 130, 0.8)'
-      for (let i = 0; i < 3; i++) {
-        const a = (d.seed + i * 2.2)
-        ctx.beginPath()
-        ctx.ellipse(d.x + Math.cos(a) * 7, d.y + Math.sin(a) * 4, 3.4 - i * 0.6, 2.4 - i * 0.4, a, 0, Math.PI * 2)
-        ctx.fill()
-      }
-      ctx.fillStyle = 'rgba(206, 198, 176, 0.85)'
-      ctx.beginPath(); ctx.ellipse(d.x + 2, d.y - 1.5, 2, 1.4, 0.4, 0, Math.PI * 2); ctx.fill()
-    } else if (d.kind === 'mushrooms') {
-      for (let i = 0; i < 3; i++) {
-        const mx = d.x + Math.cos(d.seed + i * 2.1) * 6
-        const my = d.y + Math.sin(d.seed + i * 2.1) * 4
-        ctx.fillStyle = '#EFE6D2'
-        ctx.fillRect(mx - 1, my - 3, 2, 3.4)
-        ctx.fillStyle = i % 2 ? '#C9525E' : '#D98E4A'
-        ctx.beginPath(); ctx.ellipse(mx, my - 3.4, 3, 1.9, 0, Math.PI, 0); ctx.fill()
-        ctx.fillStyle = 'rgba(251, 243, 228, 0.9)'
-        ctx.beginPath(); ctx.arc(mx - 1, my - 4.2, 0.55, 0, Math.PI * 2); ctx.fill()
-      }
-    } else {
-      ctx.fillStyle = 'rgba(122, 160, 88, 0.6)'
-      for (let i = 0; i < 5; i++) {
-        const a = d.seed + i * 1.3
-        ctx.beginPath()
-        ctx.ellipse(d.x + Math.cos(a) * 8, d.y + Math.sin(a) * 5, 2.6, 1.7, a, 0, Math.PI * 2)
-        ctx.fill()
-      }
-      ctx.fillStyle = '#F7F1DE'
-      ctx.beginPath(); ctx.arc(d.x + 3, d.y - 2, 1.3, 0, Math.PI * 2); ctx.fill()
     }
   }
 }
@@ -422,34 +309,6 @@ function drawButterflies(ctx: CanvasRenderingContext2D, g: Game, time: number): 
   }
 }
 
-// The meadow fades into fog-dark at the world's rim, so the edge of the map
-// reads as unexplored gloom rolling in — never a hard border.
-function drawEdgeFade(ctx: CanvasRenderingContext2D, g: Game): void {
-  const { w: WW, h: WH } = g.world
-  const F = 46
-  const dark = (a: number) => `rgba(30, 42, 26, ${a})`
-  let gr = ctx.createLinearGradient(0, 0, 0, F)
-  gr.addColorStop(0, dark(1)); gr.addColorStop(1, dark(0))
-  ctx.fillStyle = gr; ctx.fillRect(0, 0, WW, F)
-  gr = ctx.createLinearGradient(0, WH, 0, WH - F)
-  gr.addColorStop(0, dark(1)); gr.addColorStop(1, dark(0))
-  ctx.fillStyle = gr; ctx.fillRect(0, WH - F, WW, F)
-  gr = ctx.createLinearGradient(0, 0, F, 0)
-  gr.addColorStop(0, dark(1)); gr.addColorStop(1, dark(0))
-  ctx.fillStyle = gr; ctx.fillRect(0, 0, F, WH)
-  gr = ctx.createLinearGradient(WW, 0, WW - F, 0)
-  gr.addColorStop(0, dark(1)); gr.addColorStop(1, dark(0))
-  ctx.fillStyle = gr; ctx.fillRect(WW - F, 0, F, WH)
-  // opaque frame overlapping the boundary — buries the meadow's antialiased
-  // edge so not even a hairline of the world rect survives
-  const M = 600
-  ctx.fillStyle = dark(1)
-  ctx.fillRect(-M, -M, WW + M * 2, M + 2)
-  ctx.fillRect(-M, WH - 2, WW + M * 2, M + 2)
-  ctx.fillRect(-M, -M, M + 2, WH + M * 2)
-  ctx.fillRect(WW - 2, -M, M + 2, WH + M * 2)
-}
-
 // Stand a sprite up out of the tilted ground. Undo the view's squash, then
 // shift so the sprite's own y still lands on the ground point it was drawn
 // for — which is why every sprite function could stay exactly as it was.
@@ -458,244 +317,433 @@ function upright(ctx: CanvasRenderingContext2D, y: number): void {
   ctx.translate(0, y * (TILT - 1))
 }
 
-export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
-  const ctx = canvas.getContext('2d')!
-  const dpr = window.devicePixelRatio || 1
-  const vw = canvas.width / dpr, vh = canvas.height / dpr
-  ctx.save()
-  ctx.scale(dpr, dpr)
+// ---- the draw list ----
+// Rebuilt every frame from what the camera can see, and reused rather than
+// reallocated: a frame should not leave anything behind for the collector.
+const drawList: Ent[] = []
+const drawSprite: (Sprite | null)[] = []
+const fields: Ent[] = []
+const shrined = new Map<number, number>()
+const hurt: Ent[] = []
+const byDepth = (a: Ent, b: Ent): number => (a.y + a.r) - (b.y + b.r)
+// backing, healthy, wounded, grave (and every enemy), and the gloss along the top
+const BAR_FILL = ['rgba(38, 30, 20, 0.7)', '#8FCB62', '#E3B54A', '#E0705C', 'rgba(255, 255, 255, 0.3)']
 
-  // beyond-the-map backdrop matches the fog dark so unexplored map blends out
-  ctx.fillStyle = '#4A5450'
-  ctx.fillRect(0, 0, vw, vh)
-
-  const cam = g.camera
-  ctx.translate(vw / 2, vh / 2)
-  ctx.scale(cam.zoom, cam.zoom)
-  // From here on the context is *ground space*: the world plane laid down flat
-  // and squashed. Anything that genuinely lies on the ground — fields, worn
-  // earth, fog, the build grid, selection rings — draws here and gets the
-  // recession for free. Anything that stands up out of the ground calls
-  // upright() first.
-  ctx.scale(1, TILT)
-  ctx.translate(-cam.x, -cam.y)
-
-  // meadow
-  if (!groundPattern) groundPattern = makeGroundPattern(ctx)
-  ctx.fillStyle = groundPattern
-  ctx.beginPath()
-  const cr = 46
-  const { w: WW, h: WH } = g.world
-  ctx.moveTo(cr, 0)
-  ctx.arcTo(WW, 0, WW, WH, cr)
-  ctx.arcTo(WW, WH, 0, WH, cr)
-  ctx.arcTo(0, WH, 0, 0, cr)
-  ctx.arcTo(0, 0, WW, 0, cr)
-  ctx.closePath()
-  ctx.fill()
-
-  // what the camera can see, for culling the ground dressing
-  const view: View = {
-    x0: cam.x - vw / 2 / cam.zoom - 60, x1: cam.x + vw / 2 / cam.zoom + 60,
-    y0: cam.y - vh / 2 / cam.zoom - 60, y1: cam.y + vh / 2 / cam.zoom + 60,
-  }
-  drawZones(ctx, g, view)
-  drawStreams(ctx, g, time)
-  drawDecor(ctx, g, view)
-  // Shadows and trodden earth for every standing building, laid down here in
-  // ground space so they lie flat in the tilted plane and read as ground the
-  // building stands on rather than a decal pasted under it.
-  for (const e of g.ents) {
-    if (!isBuilding(e) || e.kind === 'wall' || e.kind === 'gate' || e.kind === 'farm') continue
-    if (g.fog[g.me].explored[fogIndex(g, e.x, e.y)] !== 1) continue
-    const bd = BUILDINGS[e.kind]
-    const k = bd.art ? bd.foot / bd.art : 1
-    groundDecal(ctx, e, bd.foot * 0.62, (e.complete === false ? 14 : 34) * k)
-  }
-
-  // selection rings under everything else
-  for (const id of g.selection) {
-    const e = g.byId.get(id)
-    if (!e) continue
-    ctx.strokeStyle = 'rgba(255, 252, 240, 0.95)'
-    ctx.lineWidth = 2.6
-    ctx.beginPath()
-    ctx.ellipse(e.x, e.y + (isBuilding(e) ? e.r * 0.45 : 5), e.r + 6, e.r + 6, 0, 0, Math.PI * 2)
-    ctx.stroke()
-    ctx.strokeStyle = 'rgba(233, 180, 76, 0.9)'
-    ctx.lineWidth = 1.4
-    ctx.beginPath()
-    ctx.ellipse(e.x, e.y + (isBuilding(e) ? e.r * 0.45 : 5), e.r + 9, e.r + 9, 0, 0, Math.PI * 2)
-    ctx.stroke()
-  }
-
-  // entities, painter's order (garrisoned units inside, enemy units in fog
-  // unseen; deer, like anything that moves, only exist in live sight)
-  // enshrined relics show as gold pips on their shrine (carried ones ride
-  // with the monk), so count them per building before the paint
-  const shrined = new Map<number, number>()
-  for (const rl of g.ents) {
-    if (rl.kind === 'relic' && rl.shrineId !== undefined) {
-      shrined.set(rl.shrineId, (shrined.get(rl.shrineId) ?? 0) + 1)
+// Has the player seen any of the ground this thing's picture stands over? A
+// tree's foot can be three cells inside the dark while its crown shows above
+// the edge of it, so the test looks up the screen as far as the sprite reaches.
+function glimpsed(g: Game, x: number, y: number, side: number, up: number): boolean {
+  const fog = g.fog[g.me]
+  const cx = Math.floor(x / 32), cy = Math.floor(y / 32)
+  const sx = Math.ceil(side / 32), sy = Math.ceil(up / 32)
+  for (let j = cy - sy; j <= cy + 1; j++) {
+    if (j < 0 || j >= fog.h) continue
+    for (let i = cx - sx; i <= cx + sx; i++) {
+      if (i < 0 || i >= fog.w) continue
+      if (fog.explored[j * fog.w + i] === 1) return true
     }
   }
+  return false
+}
+
+function paintEntity(ctx: CanvasRenderingContext2D, g: Game, e: Ent, time: number): void {
+  switch (e.kind) {
+    case 'tree': drawTree(ctx, e, time); break
+    case 'deer': drawDeer(ctx, e, time); break
+    case 'sheep': drawSheep(ctx, e, time); break
+    case 'croc': drawCroc(ctx, e, time, e.hp > 0 && inWater(g, e.x, e.y)); break
+    case 'crag': drawCrag(ctx, e); break
+    case 'goldmine': drawMine(ctx, e); break
+    case 'berrybush': drawBush(ctx, e, time); break
+    case 'stonequarry': drawQuarry(ctx, e); break
+    case 'relic': drawRelic(ctx, e, time); break
+    case 'church': e.complete ? drawChurch(ctx, e, time, shrined.get(e.id) ?? 0) : drawSite(ctx, e); break
+    case 'ministry': e.complete ? drawMinistry(ctx, e, time, shrined.get(e.id) ?? 0) : drawSite(ctx, e); break
+    case 'towncenter': e.complete ? drawTC(ctx, e, time, g.age[e.team] ?? 1) : drawSite(ctx, e); break
+    case 'house': e.complete ? drawHouse(ctx, e, time, g.age[e.team] ?? 1) : drawSite(ctx, e); break
+    case 'barracks': e.complete ? drawBarracks(ctx, e, time, g.age[e.team] ?? 1) : drawSite(ctx, e); break
+    case 'watchtower': e.complete ? drawWatchtower(ctx, e, time) : drawSite(ctx, e); break
+    case 'archeryrange': e.complete ? drawArcheryRange(ctx, e, time) : drawSite(ctx, e); break
+    case 'lumbercamp': e.complete ? drawLumberCamp(ctx, e) : drawSite(ctx, e); break
+    case 'miningcamp': e.complete ? drawMiningCamp(ctx, e) : drawSite(ctx, e); break
+    case 'mill': e.complete ? drawMill(ctx, e, time, g.age[e.team] ?? 1) : drawSite(ctx, e); break
+    case 'stable': e.complete ? drawStable(ctx, e, time) : drawSite(ctx, e); break
+    case 'abbeymill': e.complete ? drawAbbeyMill(ctx, e, time) : drawSite(ctx, e); break
+    case 'kingsbarracks': e.complete ? drawKingsBarracks(ctx, e, time) : drawSite(ctx, e); break
+    case 'guildhall': e.complete ? drawGuildhall(ctx, e, time) : drawSite(ctx, e); break
+    case 'whitekeep': e.complete ? drawWhiteKeep(ctx, e, time) : drawSite(ctx, e); break
+    case 'chamberofcommerce': e.complete ? drawChamberOfCommerce(ctx, e, time) : drawSite(ctx, e); break
+    case 'cavalryschool': e.complete ? drawCavalrySchool(ctx, e, time) : drawSite(ctx, e); break
+    case 'royalvineyard': e.complete ? drawRoyalVineyard(ctx, e, time) : drawSite(ctx, e); break
+    case 'redpalace': e.complete ? drawRedPalace(ctx, e, time) : drawSite(ctx, e); break
+    case 'wall': e.complete ? drawWall(ctx, e) : drawSite(ctx, e); break
+    case 'gate': e.complete
+      ? drawGate(ctx, e, time, g.ents.some(u =>
+          isUnit(u) && !u.hidden && u.team === e.team && dist(u.x, u.y, e.x, e.y) < 42))
+      : drawSite(ctx, e)
+      break
+    case 'villager': drawVillager(ctx, e, time, civOf(g, e)); break
+    case 'monk': drawMonk(ctx, e, time, e.relicId !== undefined); break
+    case 'swordsman': drawSwordsman(ctx, e, time, g.champs[e.team]?.infantry, civOf(g, e)); break
+    case 'spearman': drawSpearman(ctx, e, time, g.champs[e.team]?.infantry, civOf(g, e)); break
+    case 'archer': drawArcher(ctx, e, time, g.champs[e.team]?.ranged, civOf(g, e)); break
+    case 'scout': drawScout(ctx, e, time, civOf(g, e)); break
+    case 'knight': drawKnight(ctx, e, time, g.champs[e.team]?.cavalry, civOf(g, e)); break
+    case 'mangonel': drawMangonel(ctx, e, time); break
+    case 'trebuchet': drawTrebuchet(ctx, e, time); break
+    case 'siegeworkshop': e.complete ? drawSiegeWorkshop(ctx, e, time) : drawSite(ctx, e); break
+  }
+}
+
+// A building that has taken a beating burns: flames along the roof and smoke
+// trailing off east on the wind, more of both the worse it gets. It is the
+// oldest signal in the genre and still the clearest — you can see which of
+// your buildings is in trouble from across the map, without reading a bar.
+function drawBurning(ctx: CanvasRenderingContext2D, e: Ent, time: number, foot: number): void {
+  const hurt = 1 - e.hp / e.maxHp            // 0.45 .. 1
+  const fires = hurt > 0.75 ? 4 : hurt > 0.6 ? 3 : 2
+  const spots: [number, number][] = [[-0.26, 0.74], [0.24, 0.86], [0.0, 0.54], [-0.08, 1.0]] // on the roof
+  // smoke first, so the flames sit in front of it
+  for (let i = 0; i < fires; i++) {
+    const fx = e.x + spots[i][0] * foot, fy = e.y - spots[i][1] * foot
+    for (let k = 0; k < 4; k++) {
+      const p = (time * 0.42 + k / 4 + i * 0.37 + (e.seed % 10) * 0.1) % 1
+      ctx.globalAlpha = (1 - p) * 0.42
+      ctx.fillStyle = k % 2 ? '#34332F' : '#4A4843'
+      ctx.beginPath()
+      ctx.arc(fx + p * 22 + Math.sin(time * 1.3 + k + i) * 2.4, fy - 8 - p * 46, 3.5 + p * 9, 0, Math.PI * 2)
+      ctx.fill()
+    }
+  }
+  ctx.globalAlpha = 1
+  const tongue = (x: number, y: number, w: number, h: number, tip: number): void => {
+    ctx.beginPath()
+    ctx.moveTo(x - w, y)
+    ctx.quadraticCurveTo(x - w * 1.15, y - h * 0.5, x + tip, y - h)
+    ctx.quadraticCurveTo(x + w * 1.15, y - h * 0.5, x + w, y)
+    ctx.quadraticCurveTo(x, y + w * 0.7, x - w, y)
+    ctx.fill()
+  }
+  for (let i = 0; i < fires; i++) {
+    const fx = e.x + spots[i][0] * foot, fy = e.y - spots[i][1] * foot
+    const a = Math.sin(time * 11 + i * 2.1 + e.seed), b = Math.sin(time * 17 + i * 1.3)
+    const sz = (4.2 + hurt * 3.2) * (0.9 + i * 0.07)
+    ctx.fillStyle = 'rgba(255, 170, 70, 0.22)' // the glow it throws on the thatch
+    ctx.beginPath(); ctx.ellipse(fx, fy - sz * 0.6, sz * 2.4, sz * 1.8, 0, 0, Math.PI * 2); ctx.fill()
+    ctx.fillStyle = '#D9562B'
+    tongue(fx + b * 0.5, fy, sz * 0.82, sz * (2.0 + a * 0.3), 1.5 + b * 1.4)
+    tongue(fx - sz * 0.7, fy + 0.6, sz * 0.5, sz * (1.2 - a * 0.2), -0.6)
+    ctx.fillStyle = '#F29A3A'
+    tongue(fx + b * 0.4, fy + 0.4, sz * 0.56, sz * (1.36 + b * 0.22), 1 + a)
+    ctx.fillStyle = '#FBDD86'
+    tongue(fx + a * 0.3, fy + 0.6, sz * 0.3, sz * (0.74 + a * 0.12), 0.5)
+  }
+}
+
+// A building, painted about the origin: what hallSprite() is handed to bake.
+let hall: Ent | null = null
+let hallGame: Game | null = null
+function paintHall(c: CanvasRenderingContext2D, t: number): void {
+  const e = hall, g = hallGame
+  if (!e || !g) return
+  c.save()
+  c.translate(-e.x, -e.y)
+  paintStanding(c, g, e, t)
+  c.restore()
+}
+
+// Something painted the long way, in place: the picture, at the size its
+// footprint calls for, with grass grown up round its foot.
+function paintStanding(ctx: CanvasRenderingContext2D, g: Game, e: Ent, time: number): void {
+  // A building's art was drawn for one footprint; `art` records which. When
+  // the footprint changes the sprite scales about its ground point to match,
+  // rather than every building being redrawn by hand at a new size.
+  const bd = isBuilding(e) ? BUILDINGS[e.kind] : undefined
+  ctx.save()
+  if (bd?.art && bd.art !== bd.foot) {
+    const sc = bd.foot / bd.art
+    ctx.translate(e.x, e.y)
+    ctx.scale(sc, sc)
+    ctx.translate(-e.x, -e.y)
+  }
+  paintEntity(ctx, g, e, time)
+  // grass over the foot of the building — after the walls, so it overlaps
+  if (bd && e.kind !== 'wall' && e.kind !== 'gate' && e.complete !== false) {
+    baseSkirt(ctx, e, (bd.art ?? bd.foot) * 0.52)
+  }
+  ctx.restore()
+}
+
+let worldSeen: unknown = null
+
+export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
+  const ctx = canvas.getContext('2d')!
+  // the canvas may be backed at less than the device's own pixel ratio when
+  // the frame rate has asked for it, so the scale is read off the canvas
+  const dpr = canvas.clientWidth ? canvas.width / canvas.clientWidth : (window.devicePixelRatio || 1)
+  const cam = g.camera
+
+  // The lens: world to device pixels. Ground space squashes y by TILT; the
+  // offsets are whole pixels so that nothing which stands still shimmers when
+  // the camera glides past it.
+  const A = cam.zoom * dpr, D = A * TILT
+  const E = Math.round(canvas.width / 2 - A * cam.x), F = Math.round(canvas.height / 2 - D * cam.y)
+  const lens: Lens = { a: A, d: D, e: E, f: F }
+  const view: View = { x0: -E / A, x1: (canvas.width - E) / A, y0: -F / D, y1: (canvas.height - F) / D }
+  const ground = (): void => ctx.setTransform(A, 0, 0, D, E, F)
+  // Stand a sprite up out of the tilted ground at height y: undo the squash,
+  // and shift so the sprite's own y still lands on the ground point it was
+  // drawn for — which is why every sprite function could stay exactly as it was.
+  const stand = (y: number): void => ctx.setTransform(A, 0, 0, A, E, F + A * y * (TILT - 1))
+
+  atlasFrame(A)
+  // a new world has been dealt: every building picture belonged to the old one
+  if (g.byId !== worldSeen) { if (worldSeen) atlasClear(); worldSeen = g.byId }
+
+  // ---- who is on stage ----
+  hurt.length = 0
+  drawList.length = 0
+  fields.length = 0
+  shrined.clear()
+  const fog = g.fog[g.me]
+  let culled = 0
+  for (const e of g.ents) {
+    if (e.kind === 'relic' && e.shrineId !== undefined) {
+      // enshrined relics show as gold pips on their shrine (carried ones ride
+      // with the monk), so count them per building before the paint
+      shrined.set(e.shrineId, (shrined.get(e.shrineId) ?? 0) + 1)
+      continue
+    }
+    if (e.hidden) continue
+    const building = isBuilding(e)
+    const foot = building ? BUILDINGS[e.kind].foot : 0
+    const [side, up, down] = reach(e, foot)
+    if (e.x + side < view.x0 || e.x - side > view.x1 ||
+      e.y + down / TILT < view.y0 || e.y - up / TILT > view.y1) { culled++; continue }
+    const unit = isUnit(e)
+    if (unit) {
+      if (e.team !== g.me && e.team >= 0 && !isVisibleToPlayer(g, e)) continue
+    } else if (e.kind === 'deer' || e.kind === 'croc' || e.kind === 'sheep') {
+      // anything that moves only exists in live sight
+      if (fog.visible[fogIndex(g, e.x, e.y)] !== 1) continue
+    } else if (e.kind === 'relic') {
+      if (e.heldBy !== undefined || fog.explored[fogIndex(g, e.x, e.y)] !== 1) continue
+    } else if (fog.explored[fogIndex(g, e.x, e.y)] !== 1 && !glimpsed(g, e.x, e.y, side, up / TILT)) {
+      continue // never seen: it is under the dark, so don't pay to paint it
+    }
+    if (e.kind === 'farm') {
+      fields.push(e)
+      if (e.hp < e.maxHp && e.hp > 0 && e.complete !== false) hurt.push(e)
+      continue
+    }
+    drawList.push(e)
+  }
+  drawList.sort(byDepth)
+  frameStats.culled = culled
+  frameStats.drawn = drawList.length
+
+  // ---- fetch every picture before putting any down ----
+  // Baking writes to the atlas pages and drawing reads them; a browser that
+  // sees a page read and then written has to keep a copy of it. So all the
+  // writing happens here, first, and the passes below only read.
+  setDecals(false) // sprites cast no shadows of their own; see the shade pass below
+  hallFrame()
+  hallGame = g
+  let baked = 0
+  for (let pass = 0; pass < 2; pass++) {
+    const gen = atlasGeneration()
+    baked = 0
+    for (let i = 0; i < drawList.length; i++) {
+      const e = drawList[i]
+      let s = skip.has('bake') ? null : bakedSprite(g, e, time)
+      if (!s && !skip.has('bake') && !skip.has('halls') && isBuilding(e) && e.kind !== 'wall' && e.kind !== 'gate') {
+        const done = e.complete !== false
+        const age = done ? Math.max(1, Math.min(3, g.age[e.team] ?? 1)) : 0
+        hall = e
+        s = hallSprite(e.id, `${e.kind}:${e.team}:${age}`, age, time, paintHall)
+      }
+      drawSprite[i] = s
+      if (s) baked++
+      shadeSprite(e)
+    }
+    if (atlasGeneration() === gen) break // nothing was thrown out from under us
+  }
+  frameStats.baked = baked
+  frameStats.live = drawList.length - baked
+
+  // ---- the ground ----
+  if (!skip.has('ground')) drawGround(ctx, g, lens, canvas.width, canvas.height)
+  else { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#7B9052'; ctx.fillRect(0, 0, canvas.width, canvas.height) }
+  ground()
+  if (!skip.has('streams')) drawStreams(ctx, g, time, view)
+
   // Fields lie flat and are walked over, so they belong to the ground: drawn in
   // their own pass beneath everything, or a villager standing in the crop would
   // sort under the plot and vanish behind it.
-  for (const e of g.ents) {
-    if (e.kind !== 'farm') continue
+  setDecals(true)
+  for (const e of fields) {
     if (e.complete) drawFarm(ctx, e, time)
     else drawSite(ctx, e)
-    if (e.hp < e.maxHp && e.hp > 0 && e.complete !== false) {
-      const y = e.y - e.r - e.r * 0.8
-      ctx.fillStyle = 'rgba(60, 46, 30, 0.45)'
-      rrFill(ctx, e.x - 21, y - 1, 42, 5, 2.5)
-      ctx.fillStyle = e.team === g.me ? '#8FBF6A' : '#D98A7F'
-      rrFill(ctx, e.x - 20, y, Math.max(2, 40 * (e.hp / e.maxHp)), 3, 1.5)
+  }
+  setDecals(false)
+
+  // the shadows of everything that moves, flat on the ground under all of it
+  // k: how far the screen's scale has drifted from the atlas's. Exactly 1 with
+  // the zoom at rest, and then every sprite below is a straight copy of pixels.
+  const k = A / atlasRes()
+  if (!skip.has('shade')) {
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    ctx.imageSmoothingEnabled = k !== 1
+    for (const e of drawList) {
+      const s = shadeSprite(e)
+      if (s) stamp(ctx, s, Math.round(A * e.x + E), Math.round(D * e.y + F), k)
     }
+    ctx.imageSmoothingEnabled = true
+    ground()
   }
 
-  const sorted = g.ents
-    .filter(e => e.kind !== 'farm' && !e.hidden && !(isUnit(e) && e.team !== g.me && e.team >= 0 && !isVisibleToPlayer(g, e)) &&
-      !((e.kind === 'deer' || e.kind === 'croc' || e.kind === 'sheep') && g.fog[g.me].visible[fogIndex(g, e.x, e.y)] !== 1) &&
-      !(e.kind === 'relic' && (e.heldBy !== undefined || e.shrineId !== undefined ||
-        g.fog[g.me].explored[fogIndex(g, e.x, e.y)] !== 1)))
-    .sort((a, b) => (a.y + a.r) - (b.y + b.r))
-  for (const e of sorted) {
-    ctx.save()
-    upright(ctx, e.y)
-    // A building's art was drawn for one footprint; `art` records which. When
-    // the footprint changes the sprite scales about its ground point to match,
-    // rather than every building being redrawn by hand at a new size.
-    const bd = isBuilding(e) ? BUILDINGS[e.kind] : undefined
-    if (bd) setDecals(false)
-    if (bd?.art && bd.art !== bd.foot) {
-      const k = bd.foot / bd.art
-      ctx.translate(e.x, e.y)
-      ctx.scale(k, k)
-      ctx.translate(-e.x, -e.y)
+  // selection rings under everything standing
+  for (const id of g.selection) {
+    const e = g.byId.get(id)
+    if (!e) continue
+    const cy = e.y + (isBuilding(e) ? e.r * 0.45 : 5)
+    const R = e.r + 7
+    ctx.strokeStyle = 'rgba(30, 40, 24, 0.35)'
+    ctx.lineWidth = 4.6
+    ctx.beginPath(); ctx.ellipse(e.x, cy + 1.2, R, R, 0, 0, Math.PI * 2); ctx.stroke()
+    ctx.strokeStyle = 'rgba(255, 252, 240, 0.96)'
+    ctx.lineWidth = 2.6
+    ctx.beginPath(); ctx.ellipse(e.x, cy, R, R, 0, 0, Math.PI * 2); ctx.stroke()
+    ctx.strokeStyle = 'rgba(233, 180, 76, 0.9)'
+    ctx.lineWidth = 1.3
+    ctx.beginPath(); ctx.ellipse(e.x, cy, R + 3.2, R + 3.2, 0, 0, Math.PI * 2); ctx.stroke()
+  }
+
+  // ---- everything standing, back to front ----
+  // The sprites cast no shadows of their own: every shadow in the frame has
+  // already been laid on the ground, where shadows lie.
+  let flat = false   // is the context untransformed right now?
+  let smooth = true  // and is it smoothing images?
+  for (let i = 0; i < drawList.length; i++) {
+    const e = drawList[i]
+    const unit = isUnit(e)
+    const building = !unit && isBuilding(e)
+    if (skip.size && skip.has(e.kind === 'tree' ? 'trees' : unit ? 'units' : building ? (e.kind === 'wall' ? 'walls' : 'bldgs') : 'res')) continue
+    const s = drawSprite[i]
+    if (s) {
+      // the common case: a copy of pixels, with no transform to set up at all
+      if (!flat) { ctx.setTransform(1, 0, 0, 1, 0, 0); flat = true }
+      const soft = k !== 1 || (e.kind === 'tree' && (e.amount ?? 0) > 0)
+      if (soft !== smooth) { ctx.imageSmoothingEnabled = soft; smooth = soft }
+      stampBaked(ctx, e, s, Math.round(A * e.x + E), Math.round(D * e.y + F), k, A, time)
+    } else {
+      stand(e.y); flat = false
+      if (!smooth) { ctx.imageSmoothingEnabled = true; smooth = true }
+      paintStanding(ctx, g, e, time)
     }
-    switch (e.kind) {
-      case 'tree': drawTree(ctx, e, time); break
-      case 'deer': drawDeer(ctx, e, time); break
-      case 'sheep': drawSheep(ctx, e, time); break
-      case 'croc': drawCroc(ctx, e, time, e.hp > 0 && inWater(g, e.x, e.y)); break
-      case 'crag': drawCrag(ctx, e); break
-      case 'goldmine': drawMine(ctx, e); break
-      case 'berrybush': drawBush(ctx, e, time); break
-      case 'stonequarry': drawQuarry(ctx, e); break
-      case 'relic': drawRelic(ctx, e, time); break
-      case 'church': e.complete ? drawChurch(ctx, e, time, shrined.get(e.id) ?? 0) : drawSite(ctx, e); break
-      case 'ministry': e.complete ? drawMinistry(ctx, e, time, shrined.get(e.id) ?? 0) : drawSite(ctx, e); break
-      case 'towncenter': e.complete ? drawTC(ctx, e, time, g.age[e.team] ?? 1) : drawSite(ctx, e); break
-      case 'house': e.complete ? drawHouse(ctx, e, time, g.age[e.team] ?? 1) : drawSite(ctx, e); break
-      case 'barracks': e.complete ? drawBarracks(ctx, e, time, g.age[e.team] ?? 1) : drawSite(ctx, e); break
-      case 'watchtower': e.complete ? drawWatchtower(ctx, e, time) : drawSite(ctx, e); break
-      case 'archeryrange': e.complete ? drawArcheryRange(ctx, e, time) : drawSite(ctx, e); break
-      case 'lumbercamp': e.complete ? drawLumberCamp(ctx, e) : drawSite(ctx, e); break
-      case 'miningcamp': e.complete ? drawMiningCamp(ctx, e) : drawSite(ctx, e); break
-      case 'mill': e.complete ? drawMill(ctx, e, time, g.age[e.team] ?? 1) : drawSite(ctx, e); break
-      case 'stable': e.complete ? drawStable(ctx, e, time) : drawSite(ctx, e); break
-      case 'abbeymill': e.complete ? drawAbbeyMill(ctx, e, time) : drawSite(ctx, e); break
-      case 'kingsbarracks': e.complete ? drawKingsBarracks(ctx, e, time) : drawSite(ctx, e); break
-      case 'guildhall': e.complete ? drawGuildhall(ctx, e, time) : drawSite(ctx, e); break
-      case 'whitekeep': e.complete ? drawWhiteKeep(ctx, e, time) : drawSite(ctx, e); break
-      case 'chamberofcommerce': e.complete ? drawChamberOfCommerce(ctx, e, time) : drawSite(ctx, e); break
-      case 'cavalryschool': e.complete ? drawCavalrySchool(ctx, e, time) : drawSite(ctx, e); break
-      case 'royalvineyard': e.complete ? drawRoyalVineyard(ctx, e, time) : drawSite(ctx, e); break
-      case 'redpalace': e.complete ? drawRedPalace(ctx, e, time) : drawSite(ctx, e); break
-      case 'wall': e.complete ? drawWall(ctx, e) : drawSite(ctx, e); break
-      case 'gate': e.complete
-        ? drawGate(ctx, e, time, g.ents.some(u =>
-            isUnit(u) && !u.hidden && u.team === e.team && dist(u.x, u.y, e.x, e.y) < 42))
-        : drawSite(ctx, e)
-        break
-      case 'villager': drawVillager(ctx, e, time, civOf(g, e)); break
-      case 'monk': drawMonk(ctx, e, time, e.relicId !== undefined); break
-      case 'swordsman': drawSwordsman(ctx, e, time, g.champs[e.team]?.infantry, civOf(g, e)); break
-      case 'spearman': drawSpearman(ctx, e, time, g.champs[e.team]?.infantry, civOf(g, e)); break
-      case 'archer': drawArcher(ctx, e, time, g.champs[e.team]?.ranged, civOf(g, e)); break
-      case 'scout': drawScout(ctx, e, time, civOf(g, e)); break
-      case 'knight': drawKnight(ctx, e, time, g.champs[e.team]?.cavalry, civOf(g, e)); break
-      case 'mangonel': drawMangonel(ctx, e, time); break
-      case 'trebuchet': drawTrebuchet(ctx, e, time); break
-      case 'siegeworkshop': e.complete ? drawSiegeWorkshop(ctx, e, time) : drawSite(ctx, e); break
+    if (building && e.complete !== false && e.hp < e.maxHp * 0.55 && e.hp > 0 &&
+      e.kind !== 'wall' && e.kind !== 'gate') {
+      stand(e.y); flat = false
+      drawBurning(ctx, e, time, BUILDINGS[e.kind].foot)
     }
-    // grass over the foot of the building — after the walls, so it overlaps
-    if (bd && e.kind !== 'wall' && e.kind !== 'gate' && e.kind !== 'farm' && e.complete !== false) {
-      baseSkirt(ctx, e, (bd.art ?? bd.foot) * 0.52)
+    // hurt things get a bar (hunted wildlife shows its last strength too)
+    if (e.hp < e.maxHp && e.hp > 0 && e.complete !== false &&
+      (unit || building || e.kind === 'deer' || e.kind === 'croc')) hurt.push(e)
+  }
+  if (!smooth) ctx.imageSmoothingEnabled = true
+  setDecals(true)
+
+  // Health bars, over the top of everyone so a bar is never hidden behind the
+  // man in front — and all of one colour at a time, so a melee's worth of them
+  // is five fills rather than five hundred.
+  if (hurt.length) {
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    for (let pass = 0; pass < 5; pass++) {
+      ctx.fillStyle = BAR_FILL[pass]
+      ctx.beginPath()
+      for (const e of hurt) {
+        const building = isBuilding(e)
+        const w = (building ? 40 : 18) * A
+        const X = A * e.x + E - w / 2
+        // where the bar hangs, standing up out of the ground at the unit's feet
+        const Y = D * e.y + F - (e.r + (building ? e.r * 0.8 : 22)) * A
+        const frac = e.hp / e.maxHp
+        if (pass === 0) ctx.rect(Math.round(X - 1.2 * A), Math.round(Y - 1.2 * A), Math.round(w + 2.4 * A), Math.round(5.4 * A))
+        else if (pass === 4) ctx.rect(Math.round(X), Math.round(Y), Math.max(2, Math.round(w * frac)), Math.max(1, Math.round(A)))
+        else {
+          const tone = e.team !== g.me ? 3 : frac > 0.5 ? 1 : frac > 0.25 ? 2 : 3
+          if (tone === pass) ctx.rect(Math.round(X), Math.round(Y), Math.max(2, Math.round(w * frac)), Math.round(3 * A))
+        }
+      }
+      ctx.fill()
     }
-    // health bar when hurt (hunted wildlife shows its last strength too)
-    if ((isUnit(e) || isBuilding(e) || e.kind === 'deer' || e.kind === 'croc') && e.hp < e.maxHp && e.hp > 0 && (e.complete !== false)) {
-      const w = isBuilding(e) ? 40 : 18
-      const y = e.y - e.r - (isBuilding(e) ? e.r * 0.8 : 22)
-      ctx.fillStyle = 'rgba(60, 46, 30, 0.45)'
-      rrFill(ctx, e.x - w / 2 - 1, y - 1, w + 2, 5, 2.5)
-      ctx.fillStyle = e.team === g.me ? '#8FBF6A' : '#D98A7F'
-      rrFill(ctx, e.x - w / 2, y, Math.max(2, w * (e.hp / e.maxHp)), 3, 1.5)
-    }
-    setDecals(true)
-    ctx.restore()
   }
 
   // arrows and boulders
   for (const p of g.projectiles) {
-    ctx.save()
-    upright(ctx, p.y)
+    if (p.x < view.x0 - 40 || p.x > view.x1 + 40 || p.y < view.y0 - 40 || p.y > view.y1 + 160) continue
+    stand(p.y)
     if (p.kind === 'boulder') {
       // a lobbed boulder: it rides an arc above the straight line of its flight
       const total = dist(p.sx ?? p.x, p.sy ?? p.y, p.tx, p.ty) || 1
       const u = Math.min(1, Math.max(0, 1 - dist(p.x, p.y, p.tx, p.ty) / total))
       const lift = (p.arcH ?? 50) * 4 * u * (1 - u)
-      ctx.fillStyle = 'rgba(60, 46, 30, 0.18)' // its shadow tracks the ground
-      ctx.beginPath(); ctx.ellipse(p.x, p.y + 3, 4.5, 2.2, 0, 0, Math.PI * 2); ctx.fill()
+      ctx.fillStyle = 'rgba(30, 40, 26, 0.26)' // its shadow tracks the ground
+      ctx.beginPath(); ctx.ellipse(p.x + lift * 0.3, p.y + 3, 4.5, 2.2, 0, 0, Math.PI * 2); ctx.fill()
+      ctx.fillStyle = '#8E897C'
+      ctx.beginPath(); ctx.arc(p.x, p.y - lift, 4.2, 0, Math.PI * 2); ctx.fill()
       ctx.fillStyle = '#A8A395'
-      ctx.beginPath(); ctx.arc(p.x, p.y - lift, 4, 0, Math.PI * 2); ctx.fill()
+      ctx.beginPath(); ctx.arc(p.x - 0.6, p.y - lift - 0.6, 3.3, 0, Math.PI * 2); ctx.fill()
       ctx.fillStyle = '#C5C0B2'
-      ctx.beginPath(); ctx.arc(p.x - 1.2, p.y - lift - 1.2, 1.6, 0, Math.PI * 2); ctx.fill()
-      ctx.restore()
+      ctx.beginPath(); ctx.arc(p.x - 1.3, p.y - lift - 1.3, 1.6, 0, Math.PI * 2); ctx.fill()
       continue
     }
     const dx = p.tx - p.x, dy = p.ty - p.y
     const d = len(dx, dy) || 1
     const nx = dx / d, ny = dy / d
-    ctx.strokeStyle = '#6F5238'
-    ctx.lineWidth = 2
+    ctx.lineCap = 'round'
+    ctx.strokeStyle = 'rgba(40, 30, 20, 0.5)'
+    ctx.lineWidth = 3
     ctx.beginPath()
     ctx.moveTo(p.x - nx * 6, p.y - ny * 6)
     ctx.lineTo(p.x + nx * 4, p.y + ny * 4)
     ctx.stroke()
+    ctx.strokeStyle = '#8A6A45'
+    ctx.lineWidth = 1.6
+    ctx.stroke()
     ctx.fillStyle = '#FBF3E4'
     ctx.beginPath()
-    ctx.arc(p.x + nx * 5, p.y + ny * 5, 1.6, 0, Math.PI * 2)
+    ctx.arc(p.x + nx * 5, p.y + ny * 5, 1.5, 0, Math.PI * 2)
     ctx.fill()
-    ctx.restore()
+    ctx.fillStyle = '#E9E1CE' // fletching
+    ctx.beginPath()
+    ctx.arc(p.x - nx * 6, p.y - ny * 6, 1.3, 0, Math.PI * 2)
+    ctx.fill()
   }
 
-  // particles
+  // particles: drawn straight in device pixels, so there is no transform per puff
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
   for (const p of g.particles) {
-    ctx.save()
-    upright(ctx, p.y)
-    const a = 1 - p.life / p.maxLife
-    ctx.globalAlpha = Math.max(0, a * 0.85)
+    if (p.x < view.x0 - 30 || p.x > view.x1 + 30 || p.y < view.y0 - 30 || p.y > view.y1 + 120) continue
+    const X = A * p.x + E, Y = D * p.y + F
+    ctx.globalAlpha = Math.max(0, (1 - p.life / p.maxLife) * 0.85)
     ctx.fillStyle = p.color
     ctx.beginPath()
     if (p.kind === 'leaf') {
-      ctx.ellipse(p.x, p.y, p.size * 0.8, p.size * 0.45, p.life * 4, 0, Math.PI * 2)
+      ctx.ellipse(X, Y, p.size * 0.8 * A, p.size * 0.45 * A, p.life * 4, 0, Math.PI * 2)
     } else {
-      ctx.arc(p.x, p.y, p.size * (p.kind === 'puff' ? 0.6 + p.life : 1), 0, Math.PI * 2)
+      ctx.arc(X, Y, p.size * (p.kind === 'puff' ? 0.6 + p.life : 1) * A, 0, Math.PI * 2)
     }
     ctx.fill()
-    ctx.restore()
   }
   ctx.globalAlpha = 1
+  ground()
 
   drawButterflies(ctx, g, time)
 
   drawBuildGrid(ctx, g, view)
 
-  drawFog(ctx, g)
-  drawEdgeFade(ctx, g)
+  if (!skip.has('fog')) drawFog(ctx, g, time, view, lens)
 
   // tap feedback: a bright flash on whatever was touched, a settling ring on
   // bare ground — quick, quiet, and gone
@@ -823,51 +871,11 @@ export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
     ctx.globalAlpha = 1
   }
 
-  // Atmosphere. Distance in this view is *up* the screen, so a pale wash that
-  // strengthens toward the top pushes the far meadow back and lifts the near
-  // ground forward — the depth cue a real 3D engine gets from fog, plus a
-  // vignette so the eye settles in the middle of the meadow.
-  //
-  // Both are fixed to the viewport, so they're baked once into a single layer
-  // and blitted. Drawing them live cost two full-screen gradient fills every
-  // frame — 14ms at 2x DPR, which was most of a frame's budget on its own.
-  ctx.restore()
-  ctx.save()
-  ctx.scale(dpr, dpr)
-  const atmos = atmosLayer(vw, vh, dpr)
-  if (atmos) ctx.drawImage(atmos, 0, 0, vw, vh)
-  ctx.restore()
-}
-
-let atmosCanvas: HTMLCanvasElement | null = null
-let atmosKey = ''
-
-function atmosLayer(vw: number, vh: number, dpr: number): HTMLCanvasElement | null {
-  const key = `${Math.round(vw)}x${Math.round(vh)}@${dpr}`
-  if (atmosCanvas && atmosKey === key) return atmosCanvas
-  if (vw < 1 || vh < 1) return null
-  const c = atmosCanvas ?? document.createElement('canvas')
-  c.width = Math.max(1, Math.round(vw * dpr))
-  c.height = Math.max(1, Math.round(vh * dpr))
-  const a = c.getContext('2d')
-  if (!a) return null
-  a.setTransform(dpr, 0, 0, dpr, 0, 0)
-  a.clearRect(0, 0, vw, vh)
-  const haze = a.createLinearGradient(0, 0, 0, vh)
-  haze.addColorStop(0, 'rgba(196, 208, 206, 0.26)')
-  haze.addColorStop(0.38, 'rgba(196, 208, 206, 0.09)')
-  haze.addColorStop(0.75, 'rgba(196, 208, 206, 0)')
-  a.fillStyle = haze
-  a.fillRect(0, 0, vw, vh)
-  const vig = a.createRadialGradient(vw / 2, vh / 2, Math.min(vw, vh) * 0.34,
-                                     vw / 2, vh / 2, Math.max(vw, vh) * 0.78)
-  vig.addColorStop(0, 'rgba(28, 34, 24, 0)')
-  vig.addColorStop(1, 'rgba(28, 34, 24, 0.18)')
-  a.fillStyle = vig
-  a.fillRect(0, 0, vw, vh)
-  atmosCanvas = c
-  atmosKey = key
-  return c
+  // (Atmosphere — the haze toward the horizon, the low sun, the darkened
+  // corners — is not drawn here at all. It never changes, so it is a layer of
+  // its own over the canvas, #light in the page, and the browser's compositor
+  // lays it on for free instead of this loop paying for it every frame.)
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
 }
 
 // AoE-style build grid: while a building is in hand, the meadow rules itself

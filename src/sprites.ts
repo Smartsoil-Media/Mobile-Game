@@ -125,42 +125,11 @@ export function shadow(ctx: CanvasRenderingContext2D, x: number, y: number, w: n
 
 
 
-// Trees are the most numerous thing in the meadow and, sway aside, each one
-// paints the same handful of arcs every frame. Bake each distinct tree once
-// into a small offscreen canvas and blit it instead: a dozen arcs per tree per
-// frame becomes a single drawImage, which is what buys the frame budget back.
-// The sway then rides as a sub-pixel nudge of the whole sprite — at this size
-// the eye reads that as wind, and the trunk's foot moving by a pixel is
-// invisible.
-const TREE_CACHE = new Map<string, { c: HTMLCanvasElement; ox: number; oy: number }>()
-const TREE_PAD = 46
-
-function treeSprite(e: Ent): { c: HTMLCanvasElement; ox: number; oy: number } | null {
-  const felled = (e.amount ?? 0) <= 0
-  // quantise size so a growing/shrinking wood reuses a handful of bakes
-  const bucket = felled ? 0 : Math.round(((e.amount ?? 60) / 60) * 8)
-  const key = `${e.seed % 5}:${e.seed % CANOPIES.length}:${bucket}:${felled ? 1 : 0}`
-  const hit = TREE_CACHE.get(key)
-  if (hit) return hit
-  if (TREE_CACHE.size > 240) return null // pathological map: just paint live
-  const c = document.createElement('canvas')
-  c.width = TREE_PAD * 2
-  c.height = TREE_PAD * 2
-  const g = c.getContext('2d')
-  if (!g) return null
-  g.translate(TREE_PAD, TREE_PAD)
-  // paint the archetype at the origin, with sway frozen at zero
-  paintTree(g, { ...e, x: 0, y: 0, amount: felled ? 0 : (bucket / 8) * 60 } as Ent, 0)
-  const made = { c, ox: TREE_PAD, oy: TREE_PAD }
-  TREE_CACHE.set(key, made)
-  return made
-}
-
+// Trees are the most numerous thing in the meadow, and sway aside each one is
+// the same picture every frame — so the renderer bakes each distinct tree into
+// the sprite atlas (see baked.ts) and this painter only runs when one is new.
 export function drawTree(ctx: CanvasRenderingContext2D, e: Ent, t: number): void {
-  const spr = treeSprite(e)
-  if (!spr) { paintTree(ctx, e, t); return }
-  const sway = Math.sin(t * 0.8 + e.seed) * 1.5
-  ctx.drawImage(spr.c, e.x - spr.ox + sway * 0.5, e.y - spr.oy)
+  paintTree(ctx, e, t)
 }
 
 // ------------------------------------------------------------- architecture
@@ -781,7 +750,7 @@ export function chimney(ctx: CanvasRenderingContext2D, x: number, y: number,
 // through gold and rust to deep maple red. Each tree picks one family from its
 // seed and keeps it, so the wood looks planted rather than randomised.
 type Canopy = { shade: string; mid: string; lit: string }
-const CANOPIES: Canopy[] = [
+export const CANOPIES: Canopy[] = [
   { shade: '#8E3526', mid: '#B4442E', lit: '#D26B44' }, // maple, turned hard
   { shade: '#9A5822', mid: '#C0762F', lit: '#DF9A4C' }, // orange
   { shade: '#94742A', mid: '#BE9C38', lit: '#DCC059' }, // gold
@@ -793,71 +762,146 @@ const BARK_LIT = '#63503C'
 // A canopy is built in three passes — shade offset away from the sun, mid
 // tone, then a smaller lit cluster up toward the light. Overlapping circles
 // read as foliage far better than one silhouette does.
-function canopy(ctx: CanvasRenderingContext2D, cx: number, cy: number, s: number,
-                c: Canopy, blobs: [number, number, number][], sway: number): void {
-  ctx.fillStyle = c.shade
-  for (const [ox, oy, r] of blobs) {
-    ctx.beginPath()
-    ctx.arc(cx + (ox + 2.2) * s + sway * 0.4, cy + (oy + 2.0) * s, r * s, 0, Math.PI * 2)
-    ctx.fill()
-  }
-  ctx.fillStyle = c.mid
-  for (const [ox, oy, r] of blobs) {
-    ctx.beginPath()
-    ctx.arc(cx + ox * s + sway * 0.5, cy + oy * s, r * 0.94 * s, 0, Math.PI * 2)
-    ctx.fill()
-  }
-  ctx.fillStyle = c.lit
-  for (const [ox, oy, r] of blobs) {
-    if (r < 7) continue
-    ctx.beginPath()
-    ctx.arc(cx + (ox - 2.6) * s + sway * 0.7, cy + (oy - 2.8) * s, r * 0.52 * s, 0, Math.PI * 2)
-    ctx.fill()
-  }
+// blend two #rrggbb colours: k = 0 is all `a`, 1 is all `b`
+function mixHex(a: string, b: string, k: number): string {
+  const pa = parseInt(a.slice(1), 16), pb = parseInt(b.slice(1), 16)
+  const ch = (sh: number): number => Math.round(((pa >> sh) & 255) * (1 - k) + ((pb >> sh) & 255) * k)
+  return `rgb(${ch(16)}, ${ch(8)}, ${ch(0)})`
+}
+// a cheap stable dice roll off two integers, for scattering detail by seed
+function dice(a: number, b: number): number {
+  let h = (a * 374761393 + b * 668265263) | 0
+  h = (h ^ (h >>> 13)) * 1274126177
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296
 }
 
-// a tapering trunk with a couple of branches reaching into the crown
+// A crown of leaves. Built up the way the eye reads one: a dark mass first,
+// the body of the foliage over it, then the light — which only ever falls on
+// the upper left — and last the small stuff that makes it leaves and not
+// balloons: a ragged edge, and flecks of sun and shadow through the middle.
+function canopy(ctx: CanvasRenderingContext2D, cx: number, cy: number, s: number,
+                c: Canopy, blobs: [number, number, number][], sway: number, seed = 0): void {
+  const deep = mixHex(c.shade, '#1B2618', 0.42)
+  const glint = mixHex(c.lit, '#FFF3C4', 0.4)
+  const disc = (x: number, y: number, r: number): void => {
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill()
+  }
+  // the dark underside, slipped down and away from the sun
+  ctx.fillStyle = deep
+  for (const [ox, oy, r] of blobs) disc(cx + (ox + 2.6) * s + sway * 0.3, cy + (oy + 2.8) * s, r * s)
+  ctx.fillStyle = c.shade
+  for (const [ox, oy, r] of blobs) disc(cx + (ox + 1.1) * s + sway * 0.4, cy + (oy + 1.0) * s, r * 0.98 * s)
+  // a ragged outline: small clumps of leaf standing proud of each mass
+  for (let i = 0; i < blobs.length; i++) {
+    const [ox, oy, r] = blobs[i]
+    const n = Math.round(r * 0.9)
+    for (let k = 0; k < n; k++) {
+      const a = (k / n) * Math.PI * 2 + dice(seed + i, k) * 0.7
+      const lit = Math.cos(a + 2.3) > 0.2 // the side toward the sun
+      ctx.fillStyle = lit ? c.mid : c.shade
+      disc(cx + (ox + Math.cos(a) * r * 0.9) * s + sway * 0.5,
+        cy + (oy + Math.sin(a) * r * 0.9) * s, (1.9 + dice(seed + k, i) * 1.5) * s)
+    }
+  }
+  ctx.fillStyle = c.mid
+  for (const [ox, oy, r] of blobs) disc(cx + ox * s + sway * 0.5, cy + oy * s, r * 0.9 * s)
+  // where the sun lands
+  ctx.fillStyle = c.lit
+  for (const [ox, oy, r] of blobs) {
+    if (r < 6.5) continue
+    disc(cx + (ox - r * 0.24) * s + sway * 0.7, cy + (oy - r * 0.26) * s, r * 0.58 * s)
+  }
+  ctx.fillStyle = glint
+  for (const [ox, oy, r] of blobs) {
+    if (r < 8.5) continue
+    disc(cx + (ox - r * 0.38) * s + sway * 0.8, cy + (oy - r * 0.42) * s, r * 0.27 * s)
+  }
+  // leaves: flecks of light scattered over the body and of shadow through the lit side
+  for (let i = 0; i < blobs.length; i++) {
+    const [ox, oy, r] = blobs[i]
+    const n = Math.round(r * 1.1)
+    for (let k = 0; k < n; k++) {
+      const a = dice(seed + i * 7, k) * Math.PI * 2
+      const d = Math.sqrt(dice(seed + k * 3, i + 11)) * r * 0.82
+      const fx = ox + Math.cos(a) * d, fy = oy + Math.sin(a) * d
+      const sunny = (fx - ox) + (fy - oy) < -r * 0.1
+      ctx.fillStyle = sunny ? (k % 3 ? c.mid : c.shade) : (k % 3 ? c.lit : c.mid)
+      ctx.globalAlpha = sunny ? 0.55 : 0.6
+      ctx.beginPath()
+      ctx.ellipse(cx + fx * s + sway * 0.6, cy + fy * s, 1.7 * s, 1.0 * s, a, 0, Math.PI * 2)
+      ctx.fill()
+    }
+  }
+  ctx.globalAlpha = 1
+}
+
+// a tapering trunk, flared at the root, with a couple of branches reaching into the crown
 function trunk(ctx: CanvasRenderingContext2D, x: number, y: number, h: number,
                w: number, s: number): void {
   ctx.fillStyle = BARK
   ctx.beginPath()
-  ctx.moveTo(x - w * s, y)
-  ctx.quadraticCurveTo(x - w * 0.45 * s, y - h * 0.5 * s, x - w * 0.34 * s, y - h * s)
-  ctx.lineTo(x + w * 0.34 * s, y - h * s)
-  ctx.quadraticCurveTo(x + w * 0.45 * s, y - h * 0.5 * s, x + w * s, y)
+  ctx.moveTo(x - w * 1.5 * s, y + 0.6 * s)
+  ctx.quadraticCurveTo(x - w * 0.6 * s, y - h * 0.12 * s, x - w * 0.5 * s, y - h * 0.4 * s)
+  ctx.lineTo(x - w * 0.36 * s, y - h * s)
+  ctx.lineTo(x + w * 0.36 * s, y - h * s)
+  ctx.lineTo(x + w * 0.5 * s, y - h * 0.4 * s)
+  ctx.quadraticCurveTo(x + w * 0.6 * s, y - h * 0.12 * s, x + w * 1.5 * s, y + 0.6 * s)
+  ctx.quadraticCurveTo(x, y + 1.8 * s, x - w * 1.5 * s, y + 0.6 * s)
+  ctx.closePath()
+  ctx.fill()
+  // the side away from the sun
+  ctx.fillStyle = 'rgba(28, 20, 14, 0.34)'
+  ctx.beginPath()
+  ctx.moveTo(x + w * 0.05 * s, y - h * s)
+  ctx.lineTo(x + w * 0.36 * s, y - h * s)
+  ctx.lineTo(x + w * 0.5 * s, y - h * 0.4 * s)
+  ctx.quadraticCurveTo(x + w * 0.6 * s, y - h * 0.12 * s, x + w * 1.5 * s, y + 0.6 * s)
+  ctx.lineTo(x + w * 0.2 * s, y + 1.2 * s)
   ctx.closePath()
   ctx.fill()
   // sunlit edge down the left flank
   ctx.strokeStyle = BARK_LIT
-  ctx.lineWidth = 1.1 * s
+  ctx.lineWidth = 1.2 * s
+  ctx.lineCap = 'round'
   ctx.beginPath()
-  ctx.moveTo(x - w * 0.62 * s, y - h * 0.12 * s)
-  ctx.quadraticCurveTo(x - w * 0.34 * s, y - h * 0.5 * s, x - w * 0.2 * s, y - h * 0.9 * s)
+  ctx.moveTo(x - w * 0.9 * s, y - h * 0.06 * s)
+  ctx.quadraticCurveTo(x - w * 0.42 * s, y - h * 0.4 * s, x - w * 0.24 * s, y - h * 0.92 * s)
   ctx.stroke()
   // branches
   ctx.strokeStyle = BARK
-  ctx.lineWidth = 1.6 * s
+  ctx.lineWidth = 1.7 * s
   ctx.beginPath()
-  ctx.moveTo(x, y - h * 0.62 * s); ctx.lineTo(x - w * 1.9 * s, y - h * 0.95 * s)
-  ctx.moveTo(x, y - h * 0.74 * s); ctx.lineTo(x + w * 1.9 * s, y - h * 1.02 * s)
+  ctx.moveTo(x, y - h * 0.62 * s); ctx.lineTo(x - w * 2.1 * s, y - h * 0.98 * s)
+  ctx.moveTo(x, y - h * 0.74 * s); ctx.lineTo(x + w * 2.1 * s, y - h * 1.04 * s)
   ctx.stroke()
 }
 
-function paintTree(ctx: CanvasRenderingContext2D, e: Ent, t: number): void {
+// the three ways a broadleaf grows here, picked by the tree's seed: a round
+// oak, a taller ash, and a wide lime that spreads into two heads
+const CROWNS: [number, number, number][][] = [
+  [[-10, 5, 10.5], [10, 4, 10], [0, -7, 12.5], [-4, 7, 10], [6, -3, 9], [-9, -5, 7.5]],
+  [[-6.5, 7, 9], [6.5, 6, 8.5], [-2, -3, 10.5], [3, -12, 8.5], [-4, 9, 8], [5, -1, 7.5]],
+  [[-12, 3, 9.5], [11, 2, 10], [-3, -5, 10], [6, -8, 8.5], [0, 7, 10.5], [-8, 8, 7]],
+]
+
+export function paintTree(ctx: CanvasRenderingContext2D, e: Ent, t: number): void {
   if ((e.amount ?? 0) <= 0) {
     // felled: a raw stump, pale heartwood against the weathered bark
     shadow(ctx, e.x, e.y + 3, 9, 3.6)
+    ctx.fillStyle = 'rgba(178, 150, 108, 0.5)' // sawdust round the base
+    ctx.beginPath(); ctx.ellipse(e.x + 4, e.y + 3.4, 7.5, 2.6, 0.2, 0, Math.PI * 2); ctx.fill()
     ctx.fillStyle = BARK
     rr(ctx, e.x - 6, e.y - 7, 12, 11, 2.5)
     ctx.fill()
-    ctx.fillStyle = '#B79A76'
+    ctx.fillStyle = 'rgba(28, 20, 14, 0.34)'
+    rr(ctx, e.x + 1, e.y - 7, 5, 11, 2.5)
+    ctx.fill()
+    ctx.fillStyle = '#C2A57E'
     ctx.beginPath(); ctx.ellipse(e.x, e.y - 7, 6, 3.2, 0, 0, Math.PI * 2); ctx.fill()
-    ctx.strokeStyle = 'rgba(120, 96, 68, 0.7)'
-    ctx.lineWidth = 0.9
-    ctx.beginPath(); ctx.ellipse(e.x, e.y - 7, 3.2, 1.7, 0, 0, Math.PI * 2); ctx.stroke()
-    // sawdust and a few fallen leaves round the base
-    ctx.fillStyle = 'rgba(178, 150, 108, 0.5)'
-    ctx.beginPath(); ctx.ellipse(e.x + 5, e.y + 3, 4.5, 2, 0.3, 0, Math.PI * 2); ctx.fill()
+    ctx.strokeStyle = 'rgba(120, 96, 68, 0.75)'
+    ctx.lineWidth = 0.8
+    ctx.beginPath(); ctx.ellipse(e.x, e.y - 7, 4, 2.1, 0, 0, Math.PI * 2); ctx.stroke()
+    ctx.beginPath(); ctx.ellipse(e.x - 0.4, e.y - 7, 2, 1, 0, 0, Math.PI * 2); ctx.stroke()
     return
   }
   const sway = Math.sin(t * 0.8 + e.seed) * 1.5
@@ -872,23 +916,40 @@ function paintTree(ctx: CanvasRenderingContext2D, e: Ent, t: number): void {
     ctx.fillStyle = BARK
     rr(ctx, e.x - 2.6 * s, e.y - 12 * s, 5.2 * s, 15 * s, 2)
     ctx.fill()
-    const tiers: [number, number][] = [[-7, 15], [-16, 12.5], [-24, 9.5], [-31, 6]]
+    ctx.fillStyle = 'rgba(28, 20, 14, 0.34)'
+    rr(ctx, e.x + 0.4 * s, e.y - 12 * s, 2.2 * s, 15 * s, 1.5)
+    ctx.fill()
+    // each skirt of boughs: a ragged hem, the sun on its left shoulder, and
+    // the shadow of the skirt above lying across its top
+    const tiers: [number, number][] = [[-6, 15.5], [-14, 13.5], [-21, 11.2], [-27.5, 8.8], [-33, 6]]
     for (let i = 0; i < tiers.length; i++) {
       const [oy, w] = tiers[i]
-      const sk = sway * (0.2 + i * 0.22)
-      ctx.fillStyle = ['#33452C', '#3D5235', '#33452C', '#3D5235'][i]
-      ctx.beginPath()
-      ctx.moveTo(e.x + sk, e.y + (oy - 12) * s)
-      ctx.lineTo(e.x - w * s, e.y + oy * s)
-      ctx.lineTo(e.x + w * s, e.y + oy * s)
-      ctx.closePath(); ctx.fill()
-      // light catching the left side of each skirt
-      ctx.fillStyle = 'rgba(126, 152, 96, 0.34)'
-      ctx.beginPath()
-      ctx.moveTo(e.x + sk, e.y + (oy - 12) * s)
-      ctx.lineTo(e.x - w * s, e.y + oy * s)
-      ctx.lineTo(e.x - w * 0.35 * s, e.y + oy * s)
-      ctx.closePath(); ctx.fill()
+      const sk = sway * (0.15 + i * 0.2)
+      const top = e.y + (oy - 12) * s, hem = e.y + oy * s
+      const skirt = (x0: number, x1: number, fill: string): void => {
+        ctx.fillStyle = fill
+        ctx.beginPath()
+        ctx.moveTo(e.x + sk, top)
+        const teeth = 6
+        for (let k = 0; k <= teeth; k++) {
+          const u = k / teeth
+          const x = x0 + (x1 - x0) * u
+          // hem dips between the boughs
+          ctx.lineTo(e.x + x * s, hem + (k % 2 ? -1.6 : 1.2) * s * (0.6 + dice(e.seed % 5 + i, k) * 0.8))
+        }
+        ctx.closePath(); ctx.fill()
+      }
+      skirt(-w, w, i % 2 ? '#35492F' : '#2C3F29')
+      skirt(-w, -w * 0.18, 'rgba(120, 150, 92, 0.42)')  // sunlit shoulder
+      skirt(w * 0.3, w, 'rgba(14, 24, 16, 0.3)')         // the far side
+      if (i > 0) {                                        // shade from the skirt above
+        ctx.fillStyle = 'rgba(14, 24, 16, 0.32)'
+        ctx.beginPath()
+        ctx.moveTo(e.x + sk, top)
+        ctx.lineTo(e.x - w * 0.42 * s, top + 6.5 * s)
+        ctx.lineTo(e.x + w * 0.5 * s, top + 6.5 * s)
+        ctx.closePath(); ctx.fill()
+      }
     }
     return
   }
@@ -896,30 +957,39 @@ function paintTree(ctx: CanvasRenderingContext2D, e: Ent, t: number): void {
   if (variant === 3) {
     // birch: slender pale trunk, an airy gold crown high up
     shadow(ctx, e.x, e.y + 3, 11 * s, 4.4 * s)
-    ctx.fillStyle = '#D9D2C0'
+    ctx.fillStyle = '#DDD6C4'
     ctx.beginPath()
-    ctx.moveTo(e.x - 3 * s, e.y)
-    ctx.quadraticCurveTo(e.x - 1.6 * s, e.y - 12 * s, e.x - 1.5 * s, e.y - 24 * s)
+    ctx.moveTo(e.x - 3.4 * s, e.y + 0.6 * s)
+    ctx.quadraticCurveTo(e.x - 1.7 * s, e.y - 12 * s, e.x - 1.5 * s, e.y - 24 * s)
     ctx.lineTo(e.x + 1.5 * s, e.y - 24 * s)
-    ctx.quadraticCurveTo(e.x + 1.6 * s, e.y - 12 * s, e.x + 3 * s, e.y)
+    ctx.quadraticCurveTo(e.x + 1.7 * s, e.y - 12 * s, e.x + 3.4 * s, e.y + 0.6 * s)
     ctx.closePath(); ctx.fill()
-    ctx.strokeStyle = 'rgba(74, 64, 50, 0.6)'
-    ctx.lineWidth = 1.1 * s
+    ctx.fillStyle = 'rgba(96, 92, 82, 0.4)' // the side away from the sun
     ctx.beginPath()
-    ctx.moveTo(e.x - 2.2 * s, e.y - 5 * s); ctx.lineTo(e.x - 0.2 * s, e.y - 5 * s)
-    ctx.moveTo(e.x + 0.6 * s, e.y - 12 * s); ctx.lineTo(e.x + 2.4 * s, e.y - 12 * s)
-    ctx.moveTo(e.x - 2.4 * s, e.y - 18 * s); ctx.lineTo(e.x - 0.6 * s, e.y - 18 * s)
+    ctx.moveTo(e.x + 0.5 * s, e.y - 24 * s)
+    ctx.lineTo(e.x + 1.5 * s, e.y - 24 * s)
+    ctx.quadraticCurveTo(e.x + 1.7 * s, e.y - 12 * s, e.x + 3.4 * s, e.y + 0.6 * s)
+    ctx.lineTo(e.x + 0.8 * s, e.y + 0.6 * s)
+    ctx.closePath(); ctx.fill()
+    ctx.strokeStyle = 'rgba(58, 50, 40, 0.75)'
+    ctx.lineWidth = 1.1 * s
+    ctx.lineCap = 'butt'
+    ctx.beginPath()
+    ctx.moveTo(e.x - 2.3 * s, e.y - 5 * s); ctx.lineTo(e.x - 0.2 * s, e.y - 5.4 * s)
+    ctx.moveTo(e.x + 0.6 * s, e.y - 9 * s); ctx.lineTo(e.x + 2.2 * s, e.y - 9 * s)
+    ctx.moveTo(e.x - 2 * s, e.y - 13 * s); ctx.lineTo(e.x - 0.4 * s, e.y - 13.4 * s)
+    ctx.moveTo(e.x + 0.2 * s, e.y - 17 * s); ctx.lineTo(e.x + 1.6 * s, e.y - 17 * s)
+    ctx.moveTo(e.x - 1.5 * s, e.y - 21 * s); ctx.lineTo(e.x - 0.2 * s, e.y - 21.2 * s)
     ctx.stroke()
     canopy(ctx, e.x, e.y - 29 * s, s, CANOPIES[2],
-      [[-7, 3, 8], [7, 2, 7.5], [0, -4, 9], [-2, 6, 7]], sway)
+      [[-7, 3, 8], [7, 2, 7.5], [0, -4, 9], [-2, 6, 7], [5, -6, 6]], sway, 3)
     return
   }
 
   // broadleaf — the workhorse of the wood
   shadow(ctx, e.x, e.y + 4, 15 * s, 6 * s)
   trunk(ctx, e.x, e.y, 18, 3.6, s)
-  canopy(ctx, e.x, e.y - 26 * s, s, c,
-    [[-10, 5, 10.5], [10, 4, 10], [0, -7, 12.5], [-4, 7, 10], [6, -3, 9]], sway)
+  canopy(ctx, e.x, e.y - 26 * s, s, c, CROWNS[variant >> 1], sway, variant * 13 + (e.seed % CANOPIES.length))
 }
 
 // a little fleur-de-lis, the French signature, at (x, y) roughly s tall
@@ -1393,43 +1463,111 @@ export function drawDeer(ctx: CanvasRenderingContext2D, e: Ent, t: number): void
   ctx.restore()
 }
 
+// A lump of rock with three faces: the top the sun sits on, the flank turned
+// to it, and the flank turned away. `pts` is the outline, clockwise from the
+// far left; `ridge` is the height of the crest above the middle, as a fraction.
+function rock(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number,
+              seed: number, tones: [string, string, string]): void {
+  const j = (k: number): number => (dice(seed, k) - 0.5)
+  const L = x - w, R = x + w
+  const peak = x + j(1) * w * 0.5, top = y - h
+  const sh = x - w * (0.5 + j(2) * 0.2), shy = y - h * (0.62 + j(3) * 0.2) // left shoulder
+  const rs = x + w * (0.55 + j(4) * 0.2), rsy = y - h * (0.5 + j(5) * 0.2) // right shoulder
+  const mid = x + j(6) * w * 0.3 // where the two flanks meet at the foot
+  // the flank away from the sun
+  ctx.fillStyle = tones[0]
+  ctx.beginPath()
+  ctx.moveTo(peak, top); ctx.lineTo(rs, rsy); ctx.lineTo(R, y - h * 0.08); ctx.lineTo(R - w * 0.12, y + h * 0.1)
+  ctx.lineTo(mid, y + h * 0.14); ctx.closePath(); ctx.fill()
+  // the flank toward it
+  ctx.fillStyle = tones[1]
+  ctx.beginPath()
+  ctx.moveTo(peak, top); ctx.lineTo(sh, shy); ctx.lineTo(L, y - h * 0.1); ctx.lineTo(L + w * 0.14, y + h * 0.1)
+  ctx.lineTo(mid, y + h * 0.14); ctx.closePath(); ctx.fill()
+  // the crown, catching it full
+  ctx.fillStyle = tones[2]
+  ctx.beginPath()
+  ctx.moveTo(peak, top); ctx.lineTo(sh, shy)
+  ctx.lineTo(x - w * 0.08 + j(7) * w * 0.2, y - h * (0.5 + j(8) * 0.16))
+  ctx.lineTo(rs - w * 0.34, rsy - h * 0.12); ctx.closePath(); ctx.fill()
+}
+
+// grass and weeds gathered round the foot of something heavy
+function footTufts(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, seed: number, n: number): void {
+  ctx.lineCap = 'round'
+  for (let i = 0; i < n; i++) {
+    const u = (i + dice(seed, i + 40) * 0.8) / n * 2 - 1
+    const bx = x + u * w, by = y + (1 - u * u) * w * 0.16 + (dice(seed, i + 60) - 0.5) * 2
+    for (let k = -1; k <= 1; k++) {
+      ctx.strokeStyle = k ? 'rgba(96, 128, 66, 0.85)' : 'rgba(138, 166, 92, 0.9)'
+      ctx.lineWidth = 1
+      ctx.beginPath()
+      ctx.moveTo(bx + k * 1.2, by + 1)
+      ctx.quadraticCurveTo(bx + k * 1.8, by - 2.4, bx + k * 2.8 + 0.6, by - 4.2 - dice(seed, i * 3 + k + 80) * 2)
+      ctx.stroke()
+    }
+  }
+}
+
+const GOLD_ROCK: [string, string, string] = ['#7D705C', '#A39479', '#C4B595']
+const GREY_ROCK: [string, string, string] = ['#7F7B71', '#A5A093', '#C9C4B7']
+
 export function drawMine(ctx: CanvasRenderingContext2D, e: Ent): void {
   const left = Math.max(0, (e.amount ?? 500) / 500)
   if (left <= 0) {
-    // mined out: a flat patch of grey rubble
+    // mined out: a flat patch of spoil
     shadow(ctx, e.x, e.y + 6, 15, 5)
-    ctx.fillStyle = '#B9AE95'
+    ctx.fillStyle = 'rgba(120, 104, 78, 0.45)'
+    ctx.beginPath(); ctx.ellipse(e.x, e.y + 3, 20, 8, 0, 0, Math.PI * 2); ctx.fill()
     for (const [ox, oy, r] of [[-8, 2, 5], [6, 4, 4.4], [0, -2, 5.5], [12, -1, 3.4], [-14, 4, 3]]) {
-      ctx.beginPath(); ctx.ellipse(e.x + ox, e.y + oy, r, r * 0.7, 0, 0, Math.PI * 2); ctx.fill()
-    }
-    ctx.fillStyle = '#CFC4AC'
-    for (const [ox, oy, r] of [[-4, 0, 3], [8, 1, 2.6], [2, 4, 2.4]]) {
-      ctx.beginPath(); ctx.ellipse(e.x + ox, e.y + oy, r, r * 0.7, 0, 0, Math.PI * 2); ctx.fill()
+      rock(ctx, e.x + ox, e.y + oy + r * 0.5, r, r * 0.9, e.seed + ox, GOLD_ROCK)
     }
     return
   }
-  // the mound shrinks as it's mined out
+  // the outcrop shrinks as it's mined out
   const R = 34 * (0.55 + 0.45 * left)
   shadow(ctx, e.x, e.y + R * 0.55, R * 1.05, R * 0.4)
-  ctx.fillStyle = '#B3A489'
-  ctx.beginPath()
-  ctx.ellipse(e.x, e.y, R, R * 0.72, 0, 0, Math.PI * 2)
-  ctx.fill()
-  ctx.fillStyle = '#C6B89D'
-  ctx.beginPath()
-  ctx.ellipse(e.x - R * 0.2, e.y - R * 0.25, R * 0.62, R * 0.42, -0.2, 0, Math.PI * 2)
-  ctx.fill()
-  // gold nuggets
-  const nuggets = Math.max(2, Math.round(6 * left))
-  ctx.fillStyle = '#E9B44C'
-  for (let i = 0; i < nuggets; i++) {
-    const a = (i / 6) * Math.PI * 2 + e.seed
-    const nx = e.x + Math.cos(a) * R * 0.45
-    const ny = e.y - 2 + Math.sin(a) * R * 0.3
-    ctx.beginPath(); ctx.arc(nx, ny, 3.4, 0, Math.PI * 2); ctx.fill()
+  // spoil trodden into the ground round it
+  ctx.fillStyle = 'rgba(126, 108, 78, 0.5)'
+  ctx.beginPath(); ctx.ellipse(e.x, e.y + R * 0.3, R * 1.08, R * 0.36, 0, 0, Math.PI * 2); ctx.fill()
+  // boulders, far ones first
+  const sd = e.seed * 7 + 1
+  rock(ctx, e.x - R * 0.42, e.y + R * 0.02, R * 0.5, R * 0.62, sd, GOLD_ROCK)
+  rock(ctx, e.x + R * 0.46, e.y + R * 0.04, R * 0.46, R * 0.54, sd + 1, GOLD_ROCK)
+  rock(ctx, e.x + R * 0.02, e.y + R * 0.1, R * 0.62, R * 0.9, sd + 2, GOLD_ROCK)
+  rock(ctx, e.x - R * 0.66, e.y + R * 0.36, R * 0.34, R * 0.34, sd + 3, GOLD_ROCK)
+  rock(ctx, e.x + R * 0.6, e.y + R * 0.4, R * 0.36, R * 0.36, sd + 4, GOLD_ROCK)
+  rock(ctx, e.x - R * 0.04, e.y + R * 0.5, R * 0.4, R * 0.4, sd + 5, GOLD_ROCK)
+  // the gold: seams of it standing out of the stone, fewer as they are dug away
+  const veins: [number, number, number][] = [
+    [-0.06, -0.34, 1], [0.34, -0.12, 0.8], [-0.4, -0.2, 0.85], [0.1, 0.22, 0.9],
+    [-0.62, 0.2, 0.7], [0.58, 0.2, 0.75], [-0.2, 0.42, 0.7], [0.22, -0.52, 0.7],
+  ]
+  const show = Math.max(2, Math.round(veins.length * left))
+  for (let i = 0; i < show; i++) {
+    const [ox, oy, k] = veins[i]
+    const nx = e.x + ox * R, ny = e.y + oy * R, n = 3.6 * k * (0.8 + R / 90)
+    ctx.fillStyle = '#B07E24'
+    ctx.beginPath()
+    ctx.moveTo(nx - n, ny + n * 0.3); ctx.lineTo(nx - n * 0.2, ny - n * 0.9); ctx.lineTo(nx + n, ny - n * 0.2)
+    ctx.lineTo(nx + n * 0.5, ny + n * 0.8); ctx.closePath(); ctx.fill()
+    ctx.fillStyle = '#E9B44C'
+    ctx.beginPath()
+    ctx.moveTo(nx - n * 0.8, ny + n * 0.1); ctx.lineTo(nx - n * 0.2, ny - n * 0.9); ctx.lineTo(nx + n * 0.7, ny - n * 0.3)
+    ctx.lineTo(nx + n * 0.1, ny + n * 0.4); ctx.closePath(); ctx.fill()
+    ctx.fillStyle = '#FBE38A'
+    ctx.beginPath()
+    ctx.moveTo(nx - n * 0.5, ny - n * 0.1); ctx.lineTo(nx - n * 0.2, ny - n * 0.8); ctx.lineTo(nx + n * 0.3, ny - n * 0.5)
+    ctx.closePath(); ctx.fill()
   }
-  ctx.fillStyle = '#F5D584'
-  ctx.beginPath(); ctx.arc(e.x + 3, e.y - R * 0.3, 2.4, 0, Math.PI * 2); ctx.fill()
+  // one hard glint, so it reads as metal and not as yellow paint
+  ctx.fillStyle = '#FFFBE6'
+  const gx = e.x - R * 0.1, gy = e.y - R * 0.44
+  ctx.beginPath()
+  ctx.moveTo(gx, gy - 3.2); ctx.lineTo(gx + 0.8, gy - 0.8); ctx.lineTo(gx + 3.2, gy); ctx.lineTo(gx + 0.8, gy + 0.8)
+  ctx.lineTo(gx, gy + 3.2); ctx.lineTo(gx - 0.8, gy + 0.8); ctx.lineTo(gx - 3.2, gy); ctx.lineTo(gx - 0.8, gy - 0.8)
+  ctx.closePath(); ctx.fill()
+  footTufts(ctx, e.x, e.y + R * 0.5, R * 0.95, e.seed, 7)
 }
 
 export function drawBush(ctx: CanvasRenderingContext2D, e: Ent, t: number): void {
@@ -1438,36 +1576,56 @@ export function drawBush(ctx: CanvasRenderingContext2D, e: Ent, t: number): void
     shadow(ctx, e.x, e.y + 3, 8, 3)
     ctx.strokeStyle = '#8A7458'
     ctx.lineWidth = 1.8
+    ctx.lineCap = 'round'
     ctx.beginPath()
     ctx.moveTo(e.x, e.y + 3); ctx.lineTo(e.x - 4, e.y - 6)
     ctx.moveTo(e.x, e.y + 3); ctx.lineTo(e.x + 1, e.y - 8)
     ctx.moveTo(e.x, e.y + 3); ctx.lineTo(e.x + 5, e.y - 5)
+    ctx.moveTo(e.x - 2, e.y - 2); ctx.lineTo(e.x - 7, e.y - 3)
     ctx.stroke()
     ctx.fillStyle = '#9CB37E'
     ctx.beginPath(); ctx.ellipse(e.x + 5, e.y - 5, 2, 1.2, 0.4, 0, Math.PI * 2); ctx.fill()
+    ctx.beginPath(); ctx.ellipse(e.x - 4, e.y - 6.4, 1.8, 1.1, -0.5, 0, Math.PI * 2); ctx.fill()
     return
   }
   const sway = Math.sin(t * 0.9 + e.seed) * 0.8
   shadow(ctx, e.x, e.y + 4, 13, 5)
-  // rounded shrub
-  ctx.fillStyle = '#75A055'
-  for (const [ox, oy, r] of [[-6, 0, 8], [6, 0, 8], [0, -4, 9]]) {
-    ctx.beginPath(); ctx.arc(e.x + ox + sway * 0.4, e.y + oy, r, 0, Math.PI * 2); ctx.fill()
+  const disc = (x: number, y: number, r: number): void => {
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill()
   }
-  ctx.fillStyle = '#8CB56A'
-  ctx.beginPath(); ctx.arc(e.x - 2 + sway, e.y - 5, 6.5, 0, Math.PI * 2); ctx.fill()
-  // berries, thinning as the bush is picked
-  const left = (e.amount ?? 120) / 120
-  const berries = Math.max(2, Math.round(7 * left))
-  ctx.fillStyle = '#C9525E'
+  // a low dome of leaf: dark heart, body, and the sunlit shoulder
+  const clumps: [number, number, number][] = [[-7, 0, 7.5], [7, 0.5, 7.5], [0, -4.5, 9], [0, 2, 8]]
+  ctx.fillStyle = '#3C5E30'
+  for (const [ox, oy, r] of clumps) disc(e.x + ox + 1.6 + sway * 0.3, e.y + oy + 1.8, r)
+  ctx.fillStyle = '#5E8A46'
+  for (const [ox, oy, r] of clumps) disc(e.x + ox + sway * 0.4, e.y + oy, r * 0.95)
+  // leaves round the edge
+  for (let k = 0; k < 16; k++) {
+    const a = (k / 16) * Math.PI * 2 + dice(e.seed, k) * 0.5
+    ctx.fillStyle = Math.cos(a + 2.3) > 0.1 ? '#7BA85A' : '#4A7238'
+    disc(e.x + Math.cos(a) * 12.5 + sway * 0.5, e.y - 1.5 + Math.sin(a) * 8.6, 2.1 + dice(e.seed, k + 20) * 1.2)
+  }
+  ctx.fillStyle = '#7BA85A'
+  disc(e.x - 3.5 + sway, e.y - 5, 6.4)
+  disc(e.x + 5 + sway, e.y - 3, 4.2)
+  ctx.fillStyle = '#9CC574'
+  disc(e.x - 5 + sway, e.y - 6.6, 3)
+  // berries, in clusters, thinning as the bush is picked
+  const left = Math.min(1, (e.amount ?? 360) / 360)
+  const spots: [number, number][] = [[-7, -1], [5, -4], [-1, 3], [8, 2], [-4, -7], [2, -1], [-10, 3]]
+  const berries = Math.max(2, Math.round(spots.length * left))
   for (let i = 0; i < berries; i++) {
-    const a = (i / 7) * Math.PI * 2 + e.seed
-    ctx.beginPath()
-    ctx.arc(e.x + Math.cos(a) * 7, e.y - 2 + Math.sin(a) * 5, 2, 0, Math.PI * 2)
-    ctx.fill()
+    const [bx, by] = spots[i]
+    for (const [dx, dy] of [[0, 0], [2.6, 0.8], [1, 2.4]]) {
+      const x = e.x + bx + dx + sway * 0.5, y = e.y + by + dy
+      ctx.fillStyle = '#8E2F3C'
+      disc(x + 0.4, y + 0.5, 1.9)
+      ctx.fillStyle = '#CF4F5E'
+      disc(x, y, 1.7)
+      ctx.fillStyle = '#F2A3A8'
+      disc(x - 0.6, y - 0.6, 0.6)
+    }
   }
-  ctx.fillStyle = '#E58F8F'
-  ctx.beginPath(); ctx.arc(e.x + 2, e.y - 6, 1.6, 0, Math.PI * 2); ctx.fill()
 }
 
 export function drawQuarry(ctx: CanvasRenderingContext2D, e: Ent): void {
@@ -1475,45 +1633,47 @@ export function drawQuarry(ctx: CanvasRenderingContext2D, e: Ent): void {
   if (left <= 0) {
     // quarried out: cool grey rubble
     shadow(ctx, e.x, e.y + 6, 14, 5)
-    ctx.fillStyle = '#A8A395'
+    ctx.fillStyle = 'rgba(110, 108, 100, 0.4)'
+    ctx.beginPath(); ctx.ellipse(e.x, e.y + 3, 18, 7, 0, 0, Math.PI * 2); ctx.fill()
     for (const [ox, oy, r] of [[-7, 2, 4.6], [5, 4, 4], [1, -2, 5], [11, 0, 3]]) {
-      ctx.beginPath(); ctx.ellipse(e.x + ox, e.y + oy, r, r * 0.7, 0, 0, Math.PI * 2); ctx.fill()
-    }
-    ctx.fillStyle = '#C2BDB0'
-    for (const [ox, oy, r] of [[-3, 0, 2.8], [7, 2, 2.4]]) {
-      ctx.beginPath(); ctx.ellipse(e.x + ox, e.y + oy, r, r * 0.7, 0, 0, Math.PI * 2); ctx.fill()
+      rock(ctx, e.x + ox, e.y + oy + r * 0.5, r, r * 0.85, e.seed + ox, GREY_ROCK)
     }
     return
   }
   const R = 30 * (0.55 + 0.45 * left)
   shadow(ctx, e.x, e.y + R * 0.55, R * 1.05, R * 0.4)
-  // grey angular rock pile
-  ctx.fillStyle = '#A8A395'
-  ctx.beginPath()
-  ctx.ellipse(e.x, e.y, R, R * 0.7, 0, 0, Math.PI * 2)
-  ctx.fill()
-  ctx.fillStyle = '#BDB8AA'
-  ctx.beginPath()
-  ctx.moveTo(e.x - R * 0.55, e.y - R * 0.1)
-  ctx.lineTo(e.x - R * 0.15, e.y - R * 0.62)
-  ctx.lineTo(e.x + R * 0.35, e.y - R * 0.4)
-  ctx.lineTo(e.x + R * 0.5, e.y + R * 0.05)
-  ctx.closePath()
-  ctx.fill()
-  ctx.fillStyle = '#D3CEC1'
-  ctx.beginPath()
-  ctx.moveTo(e.x - R * 0.15, e.y - R * 0.62)
-  ctx.lineTo(e.x + R * 0.1, e.y - R * 0.55)
-  ctx.lineTo(e.x - R * 0.05, e.y - R * 0.25)
-  ctx.closePath()
-  ctx.fill()
+  ctx.fillStyle = 'rgba(112, 110, 100, 0.48)' // chippings underfoot
+  ctx.beginPath(); ctx.ellipse(e.x, e.y + R * 0.3, R * 1.08, R * 0.36, 0, 0, Math.PI * 2); ctx.fill()
+  const sd = e.seed * 11 + 3
+  rock(ctx, e.x - R * 0.36, e.y + R * 0.02, R * 0.52, R * 0.74, sd, GREY_ROCK)
+  rock(ctx, e.x + R * 0.4, e.y + R * 0.06, R * 0.54, R * 0.62, sd + 1, GREY_ROCK)
+  rock(ctx, e.x + R * 0.02, e.y - R * 0.06, R * 0.44, R * 0.82, sd + 2, GREY_ROCK)
+  // cut blocks stacked at the working face: square, so it reads as quarried
+  const block = (bx: number, by: number, w: number, h: number): void => {
+    ctx.fillStyle = GREY_ROCK[0]
+    ctx.beginPath()
+    ctx.moveTo(bx + w, by - h); ctx.lineTo(bx + w + h * 0.5, by - h * 1.3); ctx.lineTo(bx + w + h * 0.5, by - h * 0.3)
+    ctx.lineTo(bx + w, by); ctx.closePath(); ctx.fill()
+    ctx.fillStyle = GREY_ROCK[1]
+    ctx.fillRect(bx, by - h, w, h)
+    ctx.fillStyle = GREY_ROCK[2]
+    ctx.beginPath()
+    ctx.moveTo(bx, by - h); ctx.lineTo(bx + h * 0.5, by - h * 1.3); ctx.lineTo(bx + w + h * 0.5, by - h * 1.3)
+    ctx.lineTo(bx + w, by - h); ctx.closePath(); ctx.fill()
+  }
+  const u = R / 30
+  if (left > 0.2) block(e.x - R * 0.7, e.y + R * 0.42, 11 * u, 6.5 * u)
+  if (left > 0.45) block(e.x - R * 0.1, e.y + R * 0.5, 12 * u, 7 * u)
+  if (left > 0.7) block(e.x - R * 0.56, e.y + R * 0.2, 10 * u, 6 * u)
+  rock(ctx, e.x + R * 0.62, e.y + R * 0.42, R * 0.3, R * 0.3, sd + 3, GREY_ROCK)
   // chisel marks
-  ctx.strokeStyle = '#8F8A7C'
-  ctx.lineWidth = 1.4
+  ctx.strokeStyle = 'rgba(86, 82, 74, 0.7)'
+  ctx.lineWidth = 1.1
   ctx.beginPath()
-  ctx.moveTo(e.x + R * 0.15, e.y + R * 0.15); ctx.lineTo(e.x + R * 0.35, e.y + R * 0.25)
-  ctx.moveTo(e.x - R * 0.4, e.y + R * 0.2); ctx.lineTo(e.x - R * 0.22, e.y + R * 0.3)
+  ctx.moveTo(e.x + R * 0.2, e.y - R * 0.3); ctx.lineTo(e.x + R * 0.34, e.y - R * 0.12)
+  ctx.moveTo(e.x - R * 0.3, e.y - R * 0.34); ctx.lineTo(e.x - R * 0.2, e.y - R * 0.14)
   ctx.stroke()
+  footTufts(ctx, e.x, e.y + R * 0.52, R * 0.95, e.seed + 5, 6)
 }
 
 // ---------- Buildings ----------
