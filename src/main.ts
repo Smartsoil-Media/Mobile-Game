@@ -43,10 +43,31 @@ let frameGap = 16.7
 const tooMuchAt = new Map<number, number>() // rung -> when it last proved too slow
 const backingScale = (): number => Math.min(nativeScale(), scaleCap)
 
+// A step down is a trial. If the frames don't come any faster for it, then
+// resolution was never the problem — the commonest case being a phone in
+// low-power mode, which holds the page to thirty frames a second whatever it
+// draws — and the sharpness is handed straight back and left alone for a while.
+let trial: { from: number; gap: number; frames: number } | null = null
+let leaveAloneUntil = 0
+
 function govern(gap: number, now: number): void {
   if (scalePinned || !g.started || g.speed !== 1 || document.hidden) { slowFrames = fastFrames = 0; return }
   if (graceFrames > 0) { graceFrames--; return } // let a resize, and its re-baking, settle
   frameGap += (Math.min(gap, 100) - frameGap) * 0.1
+  if (trial) {
+    if (++trial.frames < 120) return
+    const helped = frameGap < trial.gap * 0.88
+    if (!helped) {
+      scaleCap = trial.from
+      leaveAloneUntil = now + 5 * 60 * 1000
+      graceFrames = 45
+      resize()
+    }
+    trial = null
+    slowFrames = fastFrames = 0
+    return
+  }
+  if (now < leaveAloneUntil) return
   const at = backingScale()
   if (frameGap > 23) { slowFrames++; fastFrames = 0 } else if (frameGap < 18.5) { fastFrames++; slowFrames = 0 } else { slowFrames = 0 }
   if (slowFrames > 90) {
@@ -55,6 +76,7 @@ function govern(gap: number, now: number): void {
     slowFrames = 0
     if (lower !== undefined && lower >= Math.min(1.25, nativeScale())) {
       tooMuchAt.set(at, now)
+      trial = { from: scaleCap, gap: frameGap, frames: 0 }
       scaleCap = lower
       graceFrames = 45
       resize()
@@ -190,7 +212,28 @@ requestAnimationFrame(frame)
   pinScale(n: number) {
     scalePinned = n > 0
     scaleCap = n > 0 ? n : RUNGS[0]
+    trial = null
+    leaveAloneUntil = 0
     resize()
+  },
+  /**
+   * Feed the frame-rate governor a run of frames `gap` milliseconds apart, as
+   * if the device were producing them, and report the scale it settles on.
+   * The governor can't be watched working in a headless run that holds sixty
+   * frames a second, so this is how its decisions get tested.
+   */
+  governed(gap: number, frames: number, helps = true) {
+    const was = { started: g.started, speed: g.speed }
+    g.started = true; g.speed = 1
+    let now = performance.now()
+    for (let i = 0; i < frames; i++) {
+      now += gap
+      // a device that is genuinely struggling speeds up when given fewer pixels
+      const eased = helps ? gap * (backingScale() / nativeScale()) ** 1.6 : gap
+      govern(eased, now)
+    }
+    g.started = was.started; g.speed = was.speed
+    return backingScale()
   },
   /** Mean cost of one HUD sync, in milliseconds — it runs every frame too. */
   uiCost(n = 60) {

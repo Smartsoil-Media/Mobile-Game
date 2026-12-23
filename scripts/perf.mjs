@@ -130,5 +130,28 @@ for (const map of ['classic', '7']) {
   if (one.sums.join() !== two.sums.join()) fail(`two runs of the same battle on map ${map} disagree`)
 }
 
+// ---- the resolution governor ----
+// It can't be watched working here — headless holds its sixty frames — so it
+// is fed frames at the pace a struggling phone would produce them instead.
+{
+  const pg = await open('classic')
+  const g = await pg.evaluate(() => {
+    const G = window.__game
+    G.start()
+    const native = G.renderStats().scale
+    const struggling = G.governed(40, 900, true)   // 25 fps, and fewer pixels help
+    const recovered = G.governed(12, 12000, true)  // then headroom, for long enough to trust it
+    G.pinScale(0)
+    const capped = G.governed(33.3, 900, false)    // low-power mode: 30 fps whatever is drawn
+    return { native, struggling, recovered, capped }
+  })
+  await pg.close()
+  console.log(`${'canvas scale'.padEnd(26)} ${g.native} native, ${g.struggling} when struggling, ` +
+    `${g.recovered} once recovered, ${g.capped} when capped at 30 fps`)
+  if (!(g.struggling < g.native)) fail('the governor did not give up sharpness for frame rate')
+  if (g.recovered !== g.native) fail('the governor never climbed back to full sharpness')
+  if (g.capped !== g.native) fail('the governor threw sharpness away on a device that is merely capped')
+}
+
 await browser.close()
 if (!process.exitCode) console.log('PERF CHECKS PASSED')

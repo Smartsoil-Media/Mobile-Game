@@ -429,8 +429,14 @@ await page3.evaluate(() => {
           y: Math.round((ay + Math.sin(a) * ring) / 16) * 16,
         }
         if (s.x < 100 || s.y < 100 || s.x > 1820 || s.y > 1180) continue
+        // Only what would stop the game itself from building there counts.
+        // Anything that walks — every unit, and the sheep and deer, which the
+        // game lets you build straight over — is somewhere else by the time
+        // the frame goes up, and where they happen to be standing depends on
+        // how long the tests before this one took.
         const clear = g.ents.every(e =>
-          ['villager', 'swordsman', 'spearman', 'archer', 'scout', 'knight'].includes(e.kind) ||
+          ['villager', 'swordsman', 'spearman', 'archer', 'scout', 'knight', 'monk', 'mangonel', 'trebuchet',
+            'sheep', 'deer'].includes(e.kind) ||
           Math.max(Math.abs(s.x - e.x), Math.abs(s.y - e.y)) > foot + e.r + 16)
         if (clear) return s
       }

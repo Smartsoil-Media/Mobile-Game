@@ -543,7 +543,9 @@ nearly everything is painted **once** and thereafter copied.
   something the game paints.
 - **Resolution follows the frame rate.** The canvas is backed at the screen's
   own pixel ratio while the device holds its frame rate there, and steps down
-  a rung at a time when it can't.
+  a rung at a time when it can't. A step down is a trial: if the frames come no
+  faster for it (a phone in low-power mode is held to thirty whatever it
+  draws) the sharpness is handed straight back.
 - **The simulation** files everything that never moves in a coarse grid, so a
   walker steering round obstacles looks at the trees near it rather than at
   every tree on the map. The answers are identical to the full scan — the

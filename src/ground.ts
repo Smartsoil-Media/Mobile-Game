@@ -441,6 +441,13 @@ export function streamTangent(g: Game, x: number, y: number): { tx: number; ty: 
   return { tx, ty }
 }
 
+// the stream's bed, from its edge to its middle: [width relative to the
+// stream's own, red, green, blue]
+const DEPTHS: [number, number, number, number][] = [
+  [0.5, 162, 203, 212], [-5, 134, 184, 204], [-12, 112, 167, 197],
+  [-20, 94, 151, 188], [-29, 79, 138, 179], [-38, 71, 129, 171],
+]
+
 // Winding water: wet sand at the margin, pale shallows, and a darker channel
 // down the middle, so it reads as having depth rather than being a blue road.
 function paintStreams(c: CanvasRenderingContext2D, g: Game): void {
@@ -465,13 +472,20 @@ function paintStreams(c: CanvasRenderingContext2D, g: Game): void {
     lay('rgba(240, 248, 250, 0.85)', s.w + 3)  // a line of foam where it laps
     // The water itself: bands from pale shallows to the dark of the channel,
     // run together with a blur so the bed shelves away instead of stepping.
+    // Not every browser's canvas can blur; one that can't gets three times as
+    // many bands, each a shade off the last, which comes to nearly the same.
     c.filter = `blur(${(1.5 * k).toFixed(1)}px)`
-    lay('#A2CBD4', s.w + 0.5)
-    lay('#86B8CC', s.w - 5)
-    lay('#70A7C5', s.w - 12)
-    lay('#5E97BC', s.w - 20)
-    lay('#4F8AB3', s.w - 29)
-    lay('#4781AB', s.w - 38)
+    const blurs = c.filter !== 'none'
+    const bands = blurs ? DEPTHS.length : 18
+    for (let i = 0; i < bands; i++) {
+      // how far down the shelf this band is, 0 at the edge to 1 in the channel
+      const u = bands === 1 ? 0 : i / (bands - 1)
+      const at = u * (DEPTHS.length - 1)
+      const lo = Math.min(DEPTHS.length - 2, Math.floor(at)), mix = at - lo
+      const p = DEPTHS[lo], q = DEPTHS[lo + 1]
+      const ch = (n: number): number => Math.round(p[n] + (q[n] - p[n]) * mix)
+      lay(`rgb(${ch(1)}, ${ch(2)}, ${ch(3)})`, s.w + (p[0] + (q[0] - p[0]) * mix))
+    }
     c.filter = 'none'
     // the current: faint streaks lying along the flow, each a little off the last
     c.lineCap = 'round'
