@@ -45,12 +45,84 @@ const TECH_ICON: Record<TechId, string> = {
 
 function el<T extends HTMLElement>(id: string): T { return document.getElementById(id) as T }
 
-// Menu icons are miniatures of the real in-game sprites, drawn fresh onto
-// tiny canvases so the build menu always matches the world's art.
+// Menu icons are miniatures of the real in-game sprites, so the build menu
+// always matches the world's art. Each is painted once and kept: a building is
+// laid stone by stone, and a dock of them is rebuilt every time the selection
+// changes. What is handed out is a copy, since a canvas can only sit in one
+// place on the page.
+const ICONS = new Map<string, HTMLCanvasElement>()
 function spriteIcon(kind: string, age = 2, civ: CivId = iconCiv): HTMLCanvasElement {
+  const key = `${kind}:${age}:${civ}:${iconTeam}`
+  let kept = ICONS.get(key)
+  if (!kept) { kept = paintIcon(kind, age, civ); ICONS.set(key, kept) }
   const c = document.createElement('canvas')
   c.width = c.height = 96
   c.className = 'sprite-icon'
+  c.getContext('2d')!.drawImage(kept, 0, 0)
+  return c
+}
+
+/**
+ * Paint the build menu's miniatures a few at a time while nothing is waiting
+ * on them, so the first tap on a villager doesn't have to do the lot at once.
+ */
+function warmIcons(g: Game): void {
+  const kinds = Object.keys(BUILDINGS)
+  let i = 0
+  const step = (): void => {
+    if (i >= kinds.length) return
+    const key = `${kinds[i]}:${g.age[g.me] ?? 1}:${iconCiv}:${iconTeam}`
+    if (!ICONS.has(key)) ICONS.set(key, paintIcon(kinds[i], g.age[g.me] ?? 1, iconCiv))
+    i++
+    setTimeout(step, 60)
+  }
+  setTimeout(step, 400)
+}
+
+// A building's miniature: painted once, large, then framed by where the paint
+// actually went — so the art can change shape without a table of offsets to
+// keep in step with it.
+let iconScratch: CanvasRenderingContext2D | null = null
+function frameBuilding(ctx: CanvasRenderingContext2D, paint: (c: CanvasRenderingContext2D) => void): boolean {
+  const S = 520, UP = 2 // the scratch canvas, and how much bigger than life the art is painted on it
+  if (!iconScratch) {
+    const sc = document.createElement('canvas')
+    sc.width = sc.height = S
+    iconScratch = sc.getContext('2d', { willReadFrequently: true })
+  }
+  const s = iconScratch
+  if (!s) return false
+  s.setTransform(1, 0, 0, 1, 0, 0)
+  s.clearRect(0, 0, S, S)
+  s.setTransform(UP, 0, 0, UP, S / 2, S * 0.76)
+  paint(s)
+  let x0 = S, y0 = S, x1 = -1, y1 = -1
+  try {
+    const d = s.getImageData(0, 0, S, S).data
+    for (let y = 0; y < S; y++) {
+      const row = y * S * 4 + 3
+      for (let x = 0; x < S; x++) {
+        // solid paint only: a thread of smoke shouldn't shrink the house under it
+        if (d[row + x * 4] > 110) {
+          if (x < x0) x0 = x
+          if (x > x1) x1 = x
+          if (y < y0) y0 = y
+          if (y > y1) y1 = y
+        }
+      }
+    }
+  } catch { return false }
+  if (x1 < 0) return false
+  const bw = x1 - x0 + 1, bh = y1 - y0 + 1
+  const f = Math.min(88 / bw, 88 / bh)
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(s.canvas, 48 - (x0 + bw / 2) * f, 48 - (y0 + bh / 2) * f, S * f, S * f)
+  return true
+}
+
+function paintIcon(kind: string, age: number, civ: CivId): HTMLCanvasElement {
+  const c = document.createElement('canvas')
+  c.width = c.height = 96
   const ctx = c.getContext('2d')!
   const fake: any = {
     id: 0, kind, team: iconTeam, x: 0, y: 0, r: 0, hp: 1, maxHp: 1, seed: 3,
@@ -61,31 +133,12 @@ function spriteIcon(kind: string, age = 2, civ: CivId = iconCiv): HTMLCanvasElem
   else if (kind === 'crag') fake.r = 34
   else if (kind === 'relic') fake.r = 10
   // scale fits the sprite's bounding box into the 48px icon; (cx, cy) is the
-  // sprite's visual center in its own coordinates
+  // sprite's visual center in its own coordinates. Buildings aren't listed:
+  // they are framed by measuring them (frameBuilding).
   const conf: Record<string, { scale: number; cx: number; cy: number }> = {
-    towncenter: { scale: 0.44, cx: 0, cy: -11 },
     farm: { scale: 0.85, cx: 2, cy: -1 },
-    watchtower: { scale: 0.58, cx: 0, cy: -23 },
-    archeryrange: { scale: 0.62, cx: -2, cy: -3 },
-    stable: { scale: 0.6, cx: 0, cy: -5 },
     wall: { scale: 1.5, cx: 0, cy: -3 },
     gate: { scale: 1.05, cx: 0, cy: -2 },
-    house: { scale: 1.0, cx: 0, cy: -5.5 },
-    barracks: { scale: 0.72, cx: 0, cy: -7.5 },
-    lumbercamp: { scale: 0.72, cx: 3, cy: -2.5 },
-    miningcamp: { scale: 0.78, cx: 4.5, cy: -2.5 },
-    mill: { scale: 0.7, cx: 0, cy: -12 },
-    abbeymill: { scale: 0.56, cx: 0, cy: -12 },
-    kingsbarracks: { scale: 0.6, cx: 0, cy: -9 },
-    guildhall: { scale: 0.58, cx: 0, cy: -12 },
-    whitekeep: { scale: 0.46, cx: 0, cy: -24 },
-    chamberofcommerce: { scale: 0.58, cx: 0, cy: -11 },
-    cavalryschool: { scale: 0.6, cx: 0, cy: -9 },
-    royalvineyard: { scale: 0.58, cx: 0, cy: -10 },
-    redpalace: { scale: 0.46, cx: 0, cy: -24 },
-    church: { scale: 0.6, cx: 0, cy: -14 },
-    ministry: { scale: 0.58, cx: 0, cy: -10 },
-    siegeworkshop: { scale: 0.66, cx: 0, cy: -7 },
     mangonel: { scale: 1.1, cx: 0, cy: -6 },
     tree: { scale: 0.9, cx: 0, cy: -16 },
     goldmine: { scale: 0.8, cx: 0, cy: -6 },
@@ -105,11 +158,7 @@ function spriteIcon(kind: string, age = 2, civ: CivId = iconCiv): HTMLCanvasElem
     scout: { scale: 1.15, cx: 0, cy: -10 },
     knight: { scale: 1.05, cx: 0, cy: -11 },
   }
-  const k = conf[kind] ?? { scale: 1, cx: 0, cy: 0 }
-  ctx.scale(2, 2)
-  ctx.translate(24, 24)
-  ctx.scale(k.scale, k.scale)
-  ctx.translate(-k.cx, -k.cy)
+  const draw = (ctx: CanvasRenderingContext2D): void => {
   switch (kind) {
     case 'towncenter': drawTC(ctx, fake, 0.2, age); break
     case 'farm': drawFarm(ctx, fake, 0.2); break
@@ -153,6 +202,14 @@ function spriteIcon(kind: string, age = 2, civ: CivId = iconCiv): HTMLCanvasElem
     case 'scout': drawScout(ctx, fake, 0, civ); break
     case 'knight': drawKnight(ctx, fake, 0, false, civ); break
   }
+  }
+  if (BUILDINGS[kind as Kind] && kind !== 'farm' && kind !== 'wall' && kind !== 'gate' && frameBuilding(ctx, draw)) return c
+  const k = conf[kind] ?? { scale: 1, cx: 0, cy: 0 }
+  ctx.scale(2, 2)
+  ctx.translate(24, 24)
+  ctx.scale(k.scale, k.scale)
+  ctx.translate(-k.cx, -k.cy)
+  draw(ctx)
   return c
 }
 
@@ -1255,6 +1312,7 @@ function put(id: string, text: string): void {
   el(id).textContent = text
 }
 let uiFrame = 0
+let warmedFor: unknown = null // the match whose menu icons have been got ready
 
 export function syncUI(g: Game): void {
   // The HUD belongs to a game in progress. Reading it off g.started here means
@@ -1263,6 +1321,7 @@ export function syncUI(g: Game): void {
   netNote(g)
   iconCiv = g.civs[g.me] ?? 'english'
   iconTeam = g.me
+  if (g.started && warmedFor !== g.byId) { warmedFor = g.byId; warmIcons(g) }
   const p = pop(g, g.me)
   // Only touch the page when a number has actually changed. Writing the same
   // text back still replaces the node, and the browser then re-lays-out the

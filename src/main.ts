@@ -5,6 +5,7 @@ import { findPath, inWater } from './nav'
 import { update } from './sim'
 import { render, skip as renderSkip, frameStats } from './render'
 import { atlasStats } from './atlas'
+import { hallsStats } from './halls'
 import { groundStats } from './ground'
 import { attachInput, clampCamera, selectArmy, snapPlace, commandMove, beginMuster, plantMuster } from './input'
 import * as sprites from './sprites'
@@ -203,7 +204,7 @@ requestAnimationFrame(frame)
     return ms
   },
   /** What the renderer did last frame, and how full its caches are. */
-  renderStats() { return { ...frameStats, atlas: atlasStats(), ground: groundStats(), scale: backingScale(), gap: frameGap } },
+  renderStats() { return { ...frameStats, atlas: atlasStats(), halls: hallsStats(), ground: groundStats(), scale: backingScale(), gap: frameGap } },
   /**
    * Hold the canvas at a fixed number of backing pixels per CSS pixel, or pass
    * 0 to hand it back to the frame-rate governor. For screenshots, and for

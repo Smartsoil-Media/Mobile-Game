@@ -22,6 +22,19 @@ sunlight, worn earth trodden around every standing building, and deer grazing
 the wilds. One low western sun lights all of it: every shadow on the map falls
 east.
 
+The village is built, not drawn flat. Every building is assembled from walls,
+roofs and towers that have a front, a side and a top (`src/arch.ts`), each face
+lit by how squarely it meets that sun and laid in its own material one piece at
+a time: limewash that has stained and cracked over a stone footing, oak framing
+with its braces, field-stone and dressed ashlar, brick, thatch combed down to
+the eaves, clay tile and slate with the odd slipped or mossy one. A cottage is
+thatch and plaster with its door and shutters in the village's colours; a town
+hall goes from logs to a framed hall to stone with drum towers as the ages
+turn; a keep is four towers round a great hall. A building going up shows its
+frame, its walls rising in the stuff they will stand in, the rafters going on
+pair by pair, and scaffolding against the front. `npm run buildings` lays every
+one of them out on a single sheet.
+
 ## The map
 
 Every new game rolls a **fresh map, four times the classic size**
@@ -521,9 +534,17 @@ nearly everything is painted **once** and thereafter copied.
 - **Everything standing comes out of a sprite atlas** (`src/atlas.ts`,
   `src/baked.ts`). A sprite is keyed by what changes how it *looks* — a
   swordsman's team, kit, facing, lean and which frame of his stride he is on —
-  so two hundred soldiers share a few dozen pictures. Buildings get a cell
-  each and are repainted about eight times a second, which is plenty for a
-  flag or a thread of smoke.
+  so two hundred soldiers share a few dozen pictures.
+- **A building is painted once and kept** (`src/halls.ts`). Laying every stone
+  and tile of a keep takes many times longer than a frame lasts, and none of it
+  moves. So each building's body — everything about it that stands still — is
+  painted into a canvas of its own and copied from there, and only the few
+  things that do move (a flag, smoke, a mill's sails, the bell) are drawn fresh
+  over it each frame. The body is painted again when the building itself
+  changes or the zoom settles somewhere new: one a frame, never on a frame the
+  ground is also repainting, with the old picture stretched to fit until its
+  turn comes. Buildings out of sight are got ready in frames with nothing else
+  to do, so a village you jump to from the minimap is already there.
 - **Both are baked at exactly the scale on screen**, so putting one down is a
   straight copy of pixels: nothing is resampled, which is both the sharpest a
   sprite can be and the cheapest way to draw one. A pinch stretches what is
@@ -556,15 +577,16 @@ ratio (the worst case: a phone's GPU does the copying far faster than this):
 
 | Scene | Before | After |
 | --- | --- | --- |
-| Opening view | 21 ms/frame | 7 ms |
-| Whole map, zoomed out | 16 ms | 6 ms |
-| Battle, 170 units on screen | 46 ms | 18 ms |
-| Village, 30 buildings | 30 ms | 8 ms |
-| Simulation tick, 160 units crossing a big map | 4.4 ms | 1.7 ms |
+| Opening view | 21 ms/frame | 5 ms |
+| Whole map, zoomed out | 16 ms | 5 ms |
+| Battle, 170 units on screen | 46 ms | 12 ms |
+| Village, 30 buildings | 30 ms | 5 ms |
+| Simulation tick, 160 units crossing a big map | 4.4 ms | 1.4 ms |
 
 `npm run perf` repeats these against the current build in under a minute, and
 checks what the renderer and the simulation promise while it is there: that
-only what is on screen is drawn, that it comes out of the atlas, that the
+only what is on screen is drawn, that it is copied from a picture already
+painted, that a village at rest repaints none of its buildings, that the
 caches stay inside their budgets, and that two runs of the same battle agree
 to the bit. `window.__game.paintCost()`, `tickCost()` and `renderStats()`
 report the same from any running game.
@@ -576,6 +598,7 @@ npm install
 npm run build   # bundles src/ into dist/index.html + dist/artifact.html
 npm run shot    # headless playtest + screenshots (PW_EXECUTABLE=/path/to/chromium if needed)
 npm run perf    # frame and tick cost, plus renderer and determinism checks
+npm run buildings   # every building on one sheet, in shots/buildings.png
 npm run audio   # re-render and re-encode the sound bank (needs ffmpeg-static)
 ```
 
@@ -589,11 +612,14 @@ npm run audio   # re-render and re-encode the sound bank (needs ffmpeg-static)
 | `src/data.ts` | Types, unit/building stats, balance numbers |
 | `src/world.ts` | Map generation, spawning, shared queries |
 | `src/sim.ts` | Fixed-timestep simulation: gathering, combat, construction, enemy raids |
-| `src/sprites.ts` | Cosy storybook art, all canvas vector drawing |
+| `src/sprites.ts` | People, animals, trees and resources, all canvas vector drawing |
+| `src/arch.ts` | The architecture kit: projection, light, materials, walls, roofs, towers |
+| `src/buildings.ts` | Every building, assembled from the kit; fences, gates, building sites |
 | `src/render.ts` | Camera, the draw loop, fog of war, effects |
 | `src/ground.ts` | The ground, painted once into tiles |
 | `src/atlas.ts` | The sprite atlas: pages, cells, scale |
 | `src/baked.ts` | What goes in the atlas, and how each thing is keyed |
+| `src/halls.ts` | Buildings: each body painted once and kept |
 | `src/effects.ts` | Leaves, dust, ripples, the fallen — cosmetic only |
 | `src/nav.ts` | Pathfinding grid and water |
 | `src/net.ts`, `src/rtc.ts` | The command layer, lockstep, and the link between two players |

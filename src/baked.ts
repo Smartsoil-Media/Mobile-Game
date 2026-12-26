@@ -10,7 +10,7 @@
 // round that clock", and the picture for it is painted with a stand-in entity
 // frozen at exactly that point.
 import { Ent, Game, CivId, Kind, TILT } from './data'
-import { Sprite, sprite, stamp, repaint, atlasGeneration } from './atlas'
+import { Sprite, sprite, stamp } from './atlas'
 import {
   paintTree, CANOPIES, drawMine, drawQuarry, drawBush, drawCrag, drawWall,
   drawVillager, drawMonk, drawSwordsman, drawSpearman, drawArcher, drawScout, drawKnight,
@@ -334,91 +334,6 @@ function still(e: Ent): Sprite | null {
     }
   }
   return null
-}
-
-// ---- buildings ----
-// A building is one of a kind — its own age, its own banner, a queue at its
-// door — so each gets a cell to itself. Nearly all of it is the same from one
-// frame to the next; what isn't (a flag, a thread of smoke, a mill's sails)
-// moves slowly. So the whole picture is painted afresh a few times a second,
-// each building on its own beat so they never all fall due together, and in
-// between it is one copy of pixels like everything else.
-const HALL_SLOT = 17
-const REFRESH = 0.11          // seconds between repaints, give or take
-const REFRESH_PER_FRAME = 8
-const hallBoxes = new Map<string, [number, number, number, number]>()
-const hallPainted = new Map<number, number>() // sprite key -> when it was last painted
-let hallGen = -1
-let hallScratch: CanvasRenderingContext2D | null = null
-let refreshLeft = REFRESH_PER_FRAME
-const HALL_MEASURE = 190 // half-width of the scratch canvas; buildings are big
-
-/** Call once a frame, before any building is fetched. */
-export function hallFrame(): void { refreshLeft = REFRESH_PER_FRAME }
-
-/**
- * The picture for one particular building. `look` names everything about it
- * that changes how much room it needs (its kind, its age, whether it is still
- * scaffolding); `paint` draws it around the origin as it stands at time `t`.
- */
-export function hallSprite(id: number, look: string, cls: number, t: number,
-                           paint: (c: CanvasRenderingContext2D, t: number) => void): Sprite | null {
-  if (atlasGeneration() !== hallGen) { hallGen = atlasGeneration(); hallPainted.clear() }
-  let box = hallBoxes.get(look)
-  if (!box) {
-    // Measured, like the units: painted at several moments so that the smoke
-    // at the top of its rise and the flag at the end of its swing are inside.
-    box = [HALL_MEASURE - 4, HALL_MEASURE * 1.5 - 4, HALL_MEASURE - 4, HALL_MEASURE * 0.5 - 4]
-    if (!hallScratch) {
-      const c = document.createElement('canvas')
-      c.width = c.height = HALL_MEASURE * 2
-      hallScratch = c.getContext('2d', { willReadFrequently: true })
-    }
-    if (hallScratch) {
-      const c = hallScratch, S = HALL_MEASURE * 2, oy = HALL_MEASURE * 1.5
-      c.setTransform(1, 0, 0, 1, 0, 0)
-      c.clearRect(0, 0, S, S)
-      for (const at of [0, 0.31, 0.74, 1.3, 1.9, 2.6]) {
-        c.setTransform(1, 0, 0, 1, HALL_MEASURE, oy)
-        paint(c, at)
-      }
-      try {
-        const d = c.getImageData(0, 0, S, S).data
-        let x0 = S, y0 = S, x1 = -1, y1 = -1
-        for (let y = 0; y < S; y++) {
-          for (let x = 0; x < S; x++) {
-            if (d[(y * S + x) * 4 + 3] > 6) {
-              if (x < x0) x0 = x
-              if (x > x1) x1 = x
-              if (y < y0) y0 = y
-              if (y > y1) y1 = y
-            }
-          }
-        }
-        // a building that reaches the edge of the scratch canvas has been cut
-        // off by it: no telling how big it is, so it is painted live instead
-        if (x1 >= 0 && x0 > 0 && y0 > 0 && x1 < S - 1 && y1 < S - 1) {
-          box = [HALL_MEASURE - x0 + 3, oy - y0 + 5, x1 + 1 - HALL_MEASURE + 3, y1 + 1 - oy + 3]
-        } else if (x1 >= 0) box = [0, 0, 0, 0]
-      } catch { /* a refused read: keep the generous box */ }
-    }
-    hallBoxes.set(look, box)
-  }
-  if (box[0] === 0 && box[2] === 0) return null
-  const key = HALL_SLOT * SHIFT + (((id % 262144) << 2) | (cls & 3))
-  const due = hallPainted.get(key)
-  const s = sprite(key, box[0], box[1], box[2], box[3], c => paint(c, t))
-  if (!s) return null
-  if (due === undefined) {
-    hallPainted.set(key, t + (id % 9) * 0.012) // stagger the beats
-  } else if (t - due >= REFRESH + (id % 7) * 0.008 && refreshLeft > 0) {
-    refreshLeft--
-    repaint(s, c => paint(c, t))
-    hallPainted.set(key, t)
-  } else if (t < due - 1) {
-    hallPainted.set(key, t) // the clock went backwards (a new page, a test): start over
-  }
-  return s
 }
 
 /**

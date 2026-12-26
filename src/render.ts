@@ -13,7 +13,7 @@ import { inWater } from './nav'
 import {
   drawTree, drawMine, drawBush, drawQuarry, drawDeer, drawSheep, drawCrag, drawCroc, drawTC, drawHouse, drawBarracks,
   drawLumberCamp, drawMiningCamp, drawMill, drawStable, drawFarm, drawWatchtower, drawArcheryRange, drawSite,
-  drawWall, drawGate, setDecals, baseSkirt, lean,
+  drawWall, drawGate, setDecals, baseSkirt, lean, setLayer, lookOf,
   drawAbbeyMill, drawKingsBarracks, drawGuildhall, drawWhiteKeep,
   drawChamberOfCommerce, drawCavalrySchool, drawRoyalVineyard, drawRedPalace,
   drawVillager, drawSwordsman, drawSpearman, drawArcher, drawScout, drawKnight,
@@ -21,8 +21,9 @@ import {
   drawSiegeWorkshop, drawMangonel, drawTrebuchet, drawMuster,
 } from './sprites'
 import { Sprite, atlasFrame, atlasGeneration, atlasRes, atlasClear, stamp } from './atlas'
-import { bakedSprite, stampBaked, leanOf, shadeSprite, reach, hallSprite, hallFrame } from './baked'
-import { drawGround, streamTangent, View, Lens } from './ground'
+import { bakedSprite, stampBaked, leanOf, shadeSprite, reach } from './baked'
+import { Hall, hallsFrame, hallBody, hallsClear, hallKept, hallsIdle, hallsSweep, hallSettle } from './halls'
+import { drawGround, groundBusy, streamTangent, View, Lens } from './ground'
 import { stirEffects, drawGroundEffects, drawAirEffects } from './effects'
 
 // Profiling: phases named in `skip` are left out of the frame, so a harness can
@@ -310,19 +311,12 @@ function drawButterflies(ctx: CanvasRenderingContext2D, g: Game, time: number): 
   }
 }
 
-// Stand a sprite up out of the tilted ground. Undo the view's squash, then
-// shift so the sprite's own y still lands on the ground point it was drawn
-// for — which is why every sprite function could stay exactly as it was.
-function upright(ctx: CanvasRenderingContext2D, y: number): void {
-  ctx.scale(1, 1 / TILT)
-  ctx.translate(0, y * (TILT - 1))
-}
-
 // ---- the draw list ----
 // Rebuilt every frame from what the camera can see, and reused rather than
 // reallocated: a frame should not leave anything behind for the collector.
 const drawList: Ent[] = []
 const drawSprite: (Sprite | null)[] = []
+const drawHall: (Hall | null)[] = []
 const fields: Ent[] = []
 const shrined = new Map<number, number>()
 const hurt: Ent[] = []
@@ -442,16 +436,19 @@ function drawBurning(ctx: CanvasRenderingContext2D, e: Ent, time: number, foot: 
   }
 }
 
-// A building, painted about the origin: what hallSprite() is handed to bake.
+// The part of a building that stands still, painted about the origin: what
+// hallBody() is handed to keep. Whatever moves is drawn over it every frame.
 let hall: Ent | null = null
 let hallGame: Game | null = null
-function paintHall(c: CanvasRenderingContext2D, t: number): void {
+function paintHall(c: CanvasRenderingContext2D): void {
   const e = hall, g = hallGame
   if (!e || !g) return
+  setLayer('still')
   c.save()
   c.translate(-e.x, -e.y)
-  paintStanding(c, g, e, t)
+  paintStanding(c, g, e, 0)
   c.restore()
+  setLayer('all')
 }
 
 // Something painted the long way, in place: the picture, at the size its
@@ -477,6 +474,7 @@ function paintStanding(ctx: CanvasRenderingContext2D, g: Game, e: Ent, time: num
 }
 
 let worldSeen: unknown = null
+let sweepIn = 0
 
 export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
   const ctx = canvas.getContext('2d')!
@@ -499,8 +497,10 @@ export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
   const stand = (y: number): void => ctx.setTransform(A, 0, 0, A, E, F + A * y * (TILT - 1))
 
   atlasFrame(A)
+  hallsFrame(A, groundBusy())
   // a new world has been dealt: every building picture belonged to the old one
-  if (g.byId !== worldSeen) { if (worldSeen) atlasClear(); worldSeen = g.byId }
+  if (g.byId !== worldSeen) { if (worldSeen) { atlasClear(); hallsClear() } worldSeen = g.byId }
+  if (++sweepIn >= 600) { sweepIn = 0; hallsSweep(id => g.byId.has(id)) }
 
   // ---- who is on stage ----
   hurt.length = 0
@@ -509,6 +509,8 @@ export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
   shrined.clear()
   const fog = g.fog[g.me]
   let culled = 0
+  let next: Ent | null = null, nextAway = Infinity // the nearest building off screen with no body ready
+  const midX = (view.x0 + view.x1) / 2, midY = (view.y0 + view.y1) / 2
   for (const e of g.ents) {
     if (e.kind === 'relic' && e.shrineId !== undefined) {
       // enshrined relics show as gold pips on their shrine (carried ones ride
@@ -521,7 +523,14 @@ export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
     const foot = building ? BUILDINGS[e.kind].foot : 0
     const [side, up, down] = reach(e, foot)
     if (e.x + side < view.x0 || e.x - side > view.x1 ||
-      e.y + down / TILT < view.y0 || e.y - up / TILT > view.y1) { culled++; continue }
+      e.y + down / TILT < view.y0 || e.y - up / TILT > view.y1) {
+      culled++
+      if (building && e.kind !== 'wall' && e.kind !== 'gate' && e.kind !== 'farm' && !hallKept(e.id)) {
+        const away = Math.abs(e.x - midX) + Math.abs(e.y - midY)
+        if (away < nextAway && fog.explored[fogIndex(g, e.x, e.y)] === 1) { next = e; nextAway = away }
+      }
+      continue
+    }
     const unit = isUnit(e)
     if (unit) {
       if (e.team !== g.me && e.team >= 0 && !isVisibleToPlayer(g, e)) continue
@@ -550,23 +559,36 @@ export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
   // sees a page read and then written has to keep a copy of it. So all the
   // writing happens here, first, and the passes below only read.
   setDecals(false) // sprites cast no shadows of their own; see the shade pass below
-  hallFrame()
   hallGame = g
+  // buildings keep canvases of their own, and so are untouched by the atlas starting over
+  for (let i = 0; i < drawList.length; i++) {
+    const e = drawList[i]
+    let h: Hall | null = null
+    if (isBuilding(e) && e.kind !== 'wall' && e.kind !== 'gate' && !skip.has('bake') && !skip.has('halls')) {
+      const look = lookOf(e, Math.max(1, Math.min(3, g.age[e.team] ?? 1)), shrined.get(e.id) ?? 0)
+      hall = e
+      h = hallBody(e.id, look, look + ':' + e.team, paintHall)
+    }
+    drawHall[i] = h
+  }
+  // With nothing else to paint this frame, get one building ready that is not
+  // on screen yet: the nearest. Scrolled to, or jumped to from the minimap, a
+  // village is then already there instead of being painted on arrival.
+  if (next && hallsIdle() && !skip.has('bake') && !skip.has('halls')) {
+    const look = lookOf(next, Math.max(1, Math.min(3, g.age[next.team] ?? 1)), shrined.get(next.id) ?? 0)
+    hall = next
+    const made = hallBody(next.id, look, look + ':' + next.team, paintHall)
+    if (made) hallSettle(made)
+  }
   let baked = 0
   for (let pass = 0; pass < 2; pass++) {
     const gen = atlasGeneration()
     baked = 0
     for (let i = 0; i < drawList.length; i++) {
       const e = drawList[i]
-      let s = skip.has('bake') ? null : bakedSprite(g, e, time)
-      if (!s && !skip.has('bake') && !skip.has('halls') && isBuilding(e) && e.kind !== 'wall' && e.kind !== 'gate') {
-        const done = e.complete !== false
-        const age = done ? Math.max(1, Math.min(3, g.age[e.team] ?? 1)) : 0
-        hall = e
-        s = hallSprite(e.id, `${e.kind}:${e.team}:${age}`, age, time, paintHall)
-      }
+      const s = skip.has('bake') ? null : bakedSprite(g, e, time)
       drawSprite[i] = s
-      if (s) baked++
+      if (s || drawHall[i]) baked++
       shadeSprite(e)
     }
     if (atlasGeneration() === gen) break // nothing was thrown out from under us
@@ -635,8 +657,24 @@ export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
     const building = !unit && isBuilding(e)
     if (skip.size && skip.has(e.kind === 'tree' ? 'trees' : unit ? 'units' : building ? (e.kind === 'wall' ? 'walls' : 'bldgs') : 'res')) continue
     const s = drawSprite[i]
+    const h = drawHall[i]
     const tip = s && unit ? leanOf(e) : null
-    if (s && tip) {
+    if (h) {
+      // a building: its body copied from its own canvas, then whatever about
+      // it moves drawn over the top, on the same pixel
+      if (!flat) { ctx.setTransform(1, 0, 0, 1, 0, 0); flat = true }
+      const X = Math.round(A * e.x + E), Y = Math.round(D * e.y + F)
+      const kh = A / h.res
+      if ((kh !== 1) !== smooth) { smooth = kh !== 1; ctx.imageSmoothingEnabled = smooth }
+      if (kh === 1) ctx.drawImage(h.c, X - h.l, Y - h.u)
+      else ctx.drawImage(h.c, X - h.l * kh, Y - h.u * kh, h.w * kh, h.h * kh)
+      const bd = BUILDINGS[e.kind]
+      const sc = A * (bd.art ? bd.foot / bd.art : 1)
+      ctx.setTransform(sc, 0, 0, sc, X - sc * e.x, Y - sc * e.y); flat = false
+      setLayer('moving')
+      paintEntity(ctx, g, e, time)
+      setLayer('all')
+    } else if (s && tip) {
       // a rider leaning into the trot: the picture is turned about the hooves
       stand(e.y); flat = false
       if (!smooth) { ctx.imageSmoothingEnabled = true; smooth = true }
@@ -863,39 +901,37 @@ export function render(g: Game, canvas: HTMLCanvasElement, time: number): void {
     ctx.rect(x - f, y - f, f * 2, f * 2)
     ctx.stroke()
     ctx.setLineDash([])
-    // half-opacity preview of the building itself
+    // Half-opacity preview of the building itself: the same body the finished
+    // thing will have, kept like any other so that dragging it about the map
+    // is a copy of pixels a frame and not the whole building laid again.
     ctx.globalAlpha = 0.55
-    ctx.save()
-    upright(ctx, y)
     const ghost: any = {
       id: 0, kind: g.placing, team: g.me, x, y, r: b.r, hp: 1, maxHp: 1, seed: 7,
       complete: true, garrison: 0, queue: [], angle: g.placeAngle,
     }
-    switch (g.placing) {
-      case 'towncenter': drawTC(ctx, ghost, time, g.age[g.me]); break
-      case 'house': drawHouse(ctx, ghost, time, g.age[g.me]); break
-      case 'farm': drawFarm(ctx, ghost, time); break
-      case 'barracks': drawBarracks(ctx, ghost, time, g.age[g.me]); break
-      case 'archeryrange': drawArcheryRange(ctx, ghost, time); break
-      case 'watchtower': drawWatchtower(ctx, ghost, time); break
-      case 'lumbercamp': drawLumberCamp(ctx, ghost); break
-      case 'miningcamp': drawMiningCamp(ctx, ghost); break
-      case 'mill': drawMill(ctx, ghost, time, g.age[g.me]); break
-      case 'stable': drawStable(ctx, ghost, time); break
-      case 'church': drawChurch(ctx, ghost, time); break
-      case 'ministry': drawMinistry(ctx, ghost, time); break
-      case 'gate': drawGate(ctx, ghost, time, false); break
-      case 'abbeymill': drawAbbeyMill(ctx, ghost, time); break
-      case 'kingsbarracks': drawKingsBarracks(ctx, ghost, time); break
-      case 'guildhall': drawGuildhall(ctx, ghost, time); break
-      case 'whitekeep': drawWhiteKeep(ctx, ghost, time); break
-      case 'chamberofcommerce': drawChamberOfCommerce(ctx, ghost, time); break
-      case 'cavalryschool': drawCavalrySchool(ctx, ghost, time); break
-      case 'royalvineyard': drawRoyalVineyard(ctx, ghost, time); break
-      case 'redpalace': drawRedPalace(ctx, ghost, time); break
-      case 'siegeworkshop': drawSiegeWorkshop(ctx, ghost, time); break
+    if (g.placing === 'farm') drawFarm(ctx, ghost, time) // a field lies flat, as the real one will
+    else {
+      let h: Hall | null = null
+      if (g.placing !== 'gate' && g.placing !== 'wall') {
+        const look = 'ghost:' + lookOf(ghost, Math.max(1, Math.min(3, g.age[g.me] ?? 1)), 0)
+        hall = ghost
+        hallGame = g
+        h = hallBody(-1, look, look + ':' + g.me, paintHall, true)
+      }
+      if (h) {
+        const X = Math.round(A * x + E), Y = Math.round(D * y + F), kh = A / h.res
+        ctx.setTransform(1, 0, 0, 1, 0, 0)
+        ctx.drawImage(h.c, X - h.l * kh, Y - h.u * kh, h.w * kh, h.h * kh)
+        const sc = A * (b.art ? b.foot / b.art : 1)
+        ctx.setTransform(sc, 0, 0, sc, X - sc * x, Y - sc * y)
+        setLayer('moving')
+        paintEntity(ctx, g, ghost, time)
+        setLayer('all')
+      } else {
+        stand(y)
+        paintStanding(ctx, g, ghost, time)
+      }
     }
-    ctx.restore()
     ctx.globalAlpha = 1
   }
 

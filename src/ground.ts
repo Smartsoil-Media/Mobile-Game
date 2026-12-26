@@ -11,7 +11,7 @@
 // couple a frame, and forgotten again once the pixel budget is spent.
 import { Game, Ent, BUILDINGS, isBuilding, len } from './data'
 import { inWater } from './nav'
-import { CANOPIES, groundDecal } from './sprites'
+import { CANOPIES, yardDecal } from './sprites'
 import { castShadow } from './baked'
 
 const T = 512                       // a tile is this many device pixels a side
@@ -37,6 +37,14 @@ let frameNo = 0
 let landKey = ''
 let lastA = 0
 let still = 0
+
+/**
+ * Is the ground in the middle of repainting itself for a new zoom? Other work
+ * that can wait a few frames (a building's body, say) does, rather than land
+ * on the same frames.
+ */
+let busy = false
+export function groundBusy(): boolean { return busy }
 
 export function groundStats(): { tiles: number; pixels: number } {
   return { tiles: (cur?.tiles.size ?? 0) + (old?.tiles.size ?? 0), pixels: tilePixels }
@@ -372,10 +380,7 @@ function paintGround(c: CanvasRenderingContext2D, g: Game, x0: number, y0: numbe
   // ---- worn earth and a cast shadow under every building ----
   // Laid here, flat in the tilted plane, so they read as ground the building
   // stands on rather than a decal pasted under it.
-  for (const e of yards) {
-    const bd = BUILDINGS[e.kind]
-    groundDecal(c, e, bd.foot * 0.62, (e.complete === false ? 14 : 34) * (bd.art ? bd.foot / bd.art : 1))
-  }
+  for (const e of yards) yardDecal(c, e)
 
   // ---- shade: what the trees and the rocks throw across all of that ----
   // One path, filled once, so the shadows of a wood run together into shade
@@ -679,6 +684,7 @@ export function drawGround(ctx: CanvasRenderingContext2D, g: Game, lens: Lens, p
   }
   ctx.restore()
   if (old && complete) { dropLayer(old); old = null }
+  busy = old !== null || !complete
 
   // one tile of what is about to scroll into view, if there is time to spare
   if (bakes > 0 && lens.a === cur.a) {

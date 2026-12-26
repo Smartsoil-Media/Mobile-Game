@@ -44,7 +44,7 @@ async function measure(label) {
     return { ms, ents: G.state.ents.length, ...G.renderStats() }
   })
   console.log(`${label.padEnd(26)} ${r.ms.toFixed(1).padStart(5)} ms/frame   ` +
-    `${String(r.drawn).padStart(3)} drawn of ${r.ents} (${r.baked} from the atlas, ${r.live} painted)`)
+    `${String(r.drawn).padStart(3)} drawn of ${r.ents} (${r.baked} copied from a kept picture, ${r.live} painted)`)
   return r
 }
 
@@ -96,7 +96,11 @@ await page.evaluate(() => {
   s.camera.zoom = 1.3; s.camera.x = tc.x; s.camera.y = tc.y
 })
 await page.waitForTimeout(700)
-await measure('village, 30 buildings')
+const village = await measure('village, 30 buildings')
+// a building's body is painted once and kept: a village at rest repaints none
+if (village.halls.halls < 8) fail(`only ${village.halls.halls} buildings have a body kept`)
+if (village.halls.painted !== 0) fail(`${village.halls.painted} buildings were repainted in a frame where nothing changed`)
+if (village.halls.mp > 12.5) fail('the building bodies are over budget: ' + village.halls.mp + ' MP')
 await page.close()
 
 // ---- ticks, and whether they are still deterministic ----
